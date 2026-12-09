@@ -14,3 +14,5 @@ venv/
 .ruff_cache/
 .mypy_cache/
 .DS_Store
+# CocoIndex Code (ccc)
+/.cocoindex_code/

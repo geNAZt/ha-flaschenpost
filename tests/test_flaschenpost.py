@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import math
 import sys
 import types
@@ -178,6 +179,8 @@ if "custom_components.flaschenpost" not in sys.modules:
 
 from custom_components.flaschenpost.api import (
     FlaschenpostApiClient,
+    FlaschenpostAuthError,
+    FlaschenpostError,
     cents_to_eur,
     compute_basket_class,
     compute_optimal_pack_plan,
@@ -1321,7 +1324,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
             }
 
             async def _fake_request(method, url, params=None, json_body=None, **kwargs):
-                if url == "/webshop-cart-api/api/v4/cart":
+                if url == "/webshop-cart-api/api/v3/cart":
                     return cart_data
                 if "adyen/init" in url:
                     return {
@@ -1405,7 +1408,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
 
             async def _fake_request(method, url, params=None, json_body=None, **kwargs):
                 requests_log.append((method, url, params, json_body))
-                if url == "/webshop-cart-api/api/v4/cart":
+                if url == "/webshop-cart-api/api/v3/cart":
                     return recalc_cart
                 if "validatestock" in url:
                     return {}
@@ -1497,7 +1500,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
 
             async def _fake_request(method, url, params=None, json_body=None, **kwargs):
                 requests_log.append((method, url, params, json_body))
-                if url == "/webshop-cart-api/api/v4/cart":
+                if url == "/webshop-cart-api/api/v3/cart":
                     return recalc_cart
                 if "validatestock" in url:
                     return {}
@@ -1603,7 +1606,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
 
             async def _fake_3ds_request(method, url, params=None, json_body=None, **kwargs):
                 nonlocal authorize_attempts
-                if url == "/webshop-cart-api/api/v4/cart":
+                if url == "/webshop-cart-api/api/v3/cart":
                     return recalc_cart
                 if "validatestock" in url:
                     return {}
@@ -1832,7 +1835,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
 
             async def _fake_request(method, url, params=None, json_body=None, **kwargs):
                 requests_log.append((method, url, params, json_body))
-                if url == "/webshop-cart-api/api/v4/cart":
+                if url == "/webshop-cart-api/api/v3/cart":
                     return recalc_cart
                 if "cart/actions" in url:
                     return recalc_cart
@@ -3800,6 +3803,166 @@ class TestFlaschenpostHelpers(unittest.TestCase):
                     await ee.async_will_remove_from_hass()
 
                 storage.close()
+
+        asyncio.run(_run())
+
+    def test_login_and_current_api_endpoints(self) -> None:
+        """Verify login uses /api/account/login and handles 500 rejection, 401 retry, and HTML fallback."""
+        async def _run() -> None:
+            class _FakeResp:
+                def __init__(self, status: int, body: Any, content_type: str = "application/json", cookies: dict[str, str] | None = None):
+                    self.status = status
+                    self._body = body
+                    self.headers = {"Content-Type": content_type}
+                    self._cookies = cookies or {}
+
+                async def json(self) -> Any:
+                    return self._body
+
+                async def text(self) -> str:
+                    if isinstance(self._body, str):
+                        return self._body
+                    return json.dumps(self._body)
+
+                async def __aenter__(self) -> _FakeResp:
+                    return self
+
+                async def __aexit__(self, *args: Any) -> None:
+                    pass
+
+            class _FakeCookie:
+                def __init__(self, key: str, value: str) -> None:
+                    self.key = key
+                    self.value = value
+
+            class _FakeSession:
+                def __init__(self, handler: Any) -> None:
+                    self._handler = handler
+                    self.closed = False
+                    self.cookie_jar: list[_FakeCookie] = []
+                    self.calls: list[tuple[str, str, Any, dict[str, str]]] = []
+
+                def post(self, url: str, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any) -> _FakeResp:
+                    self.calls.append(("POST", url, json, headers or {}))
+                    return self._handler("POST", url, json, headers or {})
+
+                def get(self, url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> _FakeResp:
+                    self.calls.append(("GET", url, None, headers or {}))
+                    return self._handler("GET", url, None, headers or {})
+
+                def request(self, method: str, url: str, params: Any = None, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any) -> _FakeResp:
+                    self.calls.append((method, url, json, headers or {}))
+                    return self._handler(method, url, json, headers or {})
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            # 1. Successful login via /api/account/login + cookie fallback for webUserExternalGuid
+            def _ok_handler(method: str, url: str, json_body: Any, headers: dict[str, str]) -> _FakeResp:
+                if url.endswith("/api/account/login"):
+                    return _FakeResp(200, {"bearerToken": "tok-123", "userId": 42, "shopType": 0})
+                if url.endswith("/api/myaccount"):
+                    return _FakeResp(200, {"externalId": "guid-from-myaccount", "addresses": []})
+                if url.endswith("/webshop-cart-api/api/v3/cart"):
+                    return _FakeResp(200, {"id": "cart-v3", "lineItems": []})
+                return _FakeResp(404, {})
+
+            sess1 = _FakeSession(_ok_handler)
+            sess1.cookie_jar.append(_FakeCookie("fp-account-fid", "guid-from-cookie"))
+            client1 = FlaschenpostApiClient(email="u@example.com", password="pw", session=sess1)  # type: ignore[arg-type]
+            login_data = await client1.async_login()
+            self.assertEqual(login_data["bearerToken"], "tok-123")
+            self.assertEqual(client1.web_user_guid, "guid-from-cookie")
+            self.assertEqual(sess1.calls[0][1], "https://www.flaschenpost.de/api/account/login")
+            self.assertEqual(sess1.calls[0][2], {"username": "u@example.com", "password": "pw", "captcha": ""})
+
+            acc = await client1.async_get_my_account()
+            self.assertEqual(acc["externalId"], "guid-from-myaccount")
+            cart = await client1.async_get_cart()
+            self.assertEqual(cart["id"], "cart-v3")
+
+            # 2. HTTP 500 with "Dein Login war nicht erfolgreich" raises FlaschenpostAuthError
+            def _bad_creds_handler(method: str, url: str, json_body: Any, headers: dict[str, str]) -> _FakeResp:
+                return _FakeResp(
+                    500,
+                    {
+                        "status": 500,
+                        "detail": "Dein Login war nicht erfolgreich. Bitte überprüfe Deine Eingaben und versuche es erneut.",
+                    },
+                    content_type="application/problem+json; charset=utf-8",
+                )
+
+            client2 = FlaschenpostApiClient(email="u@example.com", password="wrong", session=_FakeSession(_bad_creds_handler))  # type: ignore[arg-type]
+            with self.assertRaises(FlaschenpostAuthError):
+                await client2.async_login()
+
+            # 3. 401 retry re-logs in once and does not loop infinitely
+            attempt_counter = {"account": 0, "login": 0}
+
+            def _retry_handler(method: str, url: str, json_body: Any, headers: dict[str, str]) -> _FakeResp:
+                if url.endswith("/api/account/login"):
+                    attempt_counter["login"] += 1
+                    return _FakeResp(200, {"bearerToken": f"tok-{attempt_counter['login']}", "shopType": 0})
+                if url.endswith("/api/myaccount"):
+                    attempt_counter["account"] += 1
+                    if attempt_counter["account"] == 1:
+                        return _FakeResp(401, {"status": 401})
+                    return _FakeResp(200, {"externalId": "guid-2"})
+                return _FakeResp(404, {})
+
+            client3 = FlaschenpostApiClient(email="u@example.com", password="pw", session=_FakeSession(_retry_handler))  # type: ignore[arg-type]
+            client3._bearer_token = "expired-tok"
+            acc3 = await client3.async_get_my_account()
+            self.assertEqual(acc3["externalId"], "guid-2")
+            self.assertEqual(attempt_counter["login"], 1)
+
+            # Persistent 401 after re-login raises FlaschenpostAuthError instead of recursing forever
+            def _always_401(method: str, url: str, json_body: Any, headers: dict[str, str]) -> _FakeResp:
+                if url.endswith("/api/account/login"):
+                    return _FakeResp(200, {"bearerToken": "tok-still-401", "shopType": 0})
+                return _FakeResp(401, {"status": 401})
+
+            client4 = FlaschenpostApiClient(email="u@example.com", password="pw", session=_FakeSession(_always_401))  # type: ignore[arg-type]
+            with self.assertRaises(FlaschenpostAuthError):
+                await client4.async_get_my_account()
+
+            # 4. SPA HTML fallback on 200 raises FlaschenpostError instead of returning HTML string
+            def _html_fallback(method: str, url: str, json_body: Any, headers: dict[str, str]) -> _FakeResp:
+                if url.endswith("/api/account/login"):
+                    return _FakeResp(200, {"bearerToken": "tok-html", "shopType": 0})
+                return _FakeResp(200, "<!DOCTYPE html><html></html>", content_type="text/html; charset=utf-8")
+
+            client5 = FlaschenpostApiClient(email="u@example.com", password="pw", session=_FakeSession(_html_fallback))  # type: ignore[arg-type]
+            with self.assertRaises(FlaschenpostError):
+                await client5.async_get_my_account()
+
+            # 5. Verify v1/v3 paths for orders, cart mutations, polygon check, and checkout
+            recorded: list[tuple[str, str]] = []
+
+            async def _fake_req(method: str, url: str, **kwargs: Any) -> Any:
+                recorded.append((method, url))
+                if "isInPolygonDeliveryArea" in url:
+                    return True
+                return {"id": "cart-1", "results": [], "order": {"id": "o-1"}}
+
+            client6 = FlaschenpostApiClient(email="u@example.com", password="pw")
+            client6._request = _fake_req  # type: ignore[assignment]
+            await client6.async_get_active_orders(0)
+            await client6.async_get_order_tracking("ord-1")
+            await client6.async_get_past_orders(days=7, offset=0)
+            await client6.async_refresh_polygon_properties()
+            await client6.async_set_cart_positions([{"articleId": 123, "quantityTotal": 1}])
+            await client6.async_apply_cart_actions([{"action": "recalculate"}])
+            await client6.async_is_in_polygon_delivery_area(51.96, 7.62)
+
+            urls = [u for _, u in recorded]
+            self.assertIn("/api/myaccount/order/active/0", urls)
+            self.assertIn("/api/myaccount/order/tracking/ord-1", urls)
+            self.assertTrue(any(u.startswith("/api/myaccount/order/history/") for u in urls))
+            self.assertIn("/webshop-cart-api/api/v3/refreshPolygonProperties", urls)
+            self.assertIn("/webshop-cart-api/api/v3/addCartPositions", urls)
+            self.assertIn("/webshop-cart-api/api/v3/cart", urls)
+            self.assertIn("/webshop-checkout-api/api/v1/address/isInPolygonDeliveryArea/51.96, 7.62", urls)
 
         asyncio.run(_run())
 

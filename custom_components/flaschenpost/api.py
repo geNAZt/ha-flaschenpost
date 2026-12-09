@@ -837,10 +837,10 @@ class FlaschenpostApiClient:
             await self._session.close()
 
     async def async_login(self) -> dict[str, Any]:
-        """Authenticate with email and password (`POST /api/v2/account/login`)."""
+        """Authenticate with email and password (`POST /api/account/login`)."""
         async with self._auth_lock:
             session = await self._ensure_session()
-            url = f"{self._base_url}/api/v2/account/login"
+            url = f"{self._base_url}/api/account/login"
             headers = {
                 "User-Agent": APP_USER_AGENT,
                 "Accept": "application/json",
@@ -852,7 +852,6 @@ class FlaschenpostApiClient:
                 "username": self._email,
                 "password": self._password,
                 "captcha": "",
-                "redirectUrl": "is-not-needed",
             }
             async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status in (401, 403):
@@ -862,8 +861,23 @@ class FlaschenpostApiClient:
                     )
                 if resp.status >= 400:
                     text = await resp.text()
+                    lower_text = text.lower()
+                    if resp.status == 500 and (
+                        "login war nicht erfolgreich" in lower_text
+                        or "invalid" in lower_text
+                        or "ungültig" in lower_text
+                    ):
+                        raise FlaschenpostAuthError(
+                            f"Login rejected (HTTP {resp.status}): {text[:200]}"
+                        )
                     raise FlaschenpostError(
                         f"Login failed (HTTP {resp.status}): {text[:200]}"
+                    )
+                content_type = resp.headers.get("Content-Type", "")
+                if "json" not in content_type.lower():
+                    text = await resp.text()
+                    raise FlaschenpostError(
+                        f"Login returned unexpected content type {content_type}: {text[:200]}"
                     )
                 data: dict[str, Any] = await resp.json()
 
@@ -877,15 +891,20 @@ class FlaschenpostApiClient:
 
             self._bearer_token = token
             self._web_user_guid = data.get("webUserExternalGuid")
+            if not self._web_user_guid and session.cookie_jar:
+                for cookie in session.cookie_jar:
+                    if cookie.key == "fp-account-fid" and cookie.value:
+                        self._web_user_guid = cookie.value
+                        break
             if data.get("userId"):
                 self._customer_id = int(data["userId"])
             return data
 
     async def async_refresh_token(self) -> str:
-        """Refresh JWT access token via cookies (`GET /api/v2/account/refresh`)."""
+        """Refresh JWT access token via cookies (`GET /api/account/refresh`)."""
         async with self._auth_lock:
             session = await self._ensure_session()
-            url = f"{self._base_url}/api/v2/account/refresh"
+            url = f"{self._base_url}/api/account/refresh"
             headers = {
                 "User-Agent": APP_USER_AGENT,
                 "Accept": "application/json",
@@ -896,6 +915,11 @@ class FlaschenpostApiClient:
                 if resp.status >= 400:
                     raise FlaschenpostAuthError(
                         f"Token refresh failed (HTTP {resp.status})"
+                    )
+                content_type = resp.headers.get("Content-Type", "")
+                if "json" not in content_type.lower():
+                    raise FlaschenpostAuthError(
+                        f"Token refresh returned non-JSON content type {content_type}"
                     )
                 data = await resp.json()
 
@@ -915,8 +939,9 @@ class FlaschenpostApiClient:
         extra_headers: dict[str, str] | None = None,
         authenticated: bool = True,
         retry_on_conflict: bool = False,
+        _allow_auth_retry: bool = True,
     ) -> Any:
-        """Execute an HTTP request with automatic token refresh & 409 retry."""
+        """Execute an HTTP request with automatic re-authentication & 409 retry."""
         if authenticated and not self._bearer_token:
             await self.async_login()
 
@@ -928,7 +953,6 @@ class FlaschenpostApiClient:
         )
 
         conflict_attempts = 3 if retry_on_conflict else 1
-        auth_retried = False
 
         for attempt in range(conflict_attempts):
             headers: dict[str, str] = {
@@ -951,20 +975,23 @@ class FlaschenpostApiClient:
             async with session.request(
                 method, url, params=params, json=json_body, headers=headers
             ) as resp:
-                if authenticated and resp.status in (401, 403) and not auth_retried:
-                    auth_retried = True
-                    try:
-                        await self.async_refresh_token()
-                    except FlaschenpostError:
+                if authenticated and resp.status in (401, 403):
+                    if _allow_auth_retry:
                         await self.async_login()
-                    return await self._request(
-                        method,
-                        path_or_url,
-                        params=params,
-                        json_body=json_body,
-                        extra_headers=extra_headers,
-                        authenticated=authenticated,
-                        retry_on_conflict=retry_on_conflict,
+                        return await self._request(
+                            method,
+                            path_or_url,
+                            params=params,
+                            json_body=json_body,
+                            extra_headers=extra_headers,
+                            authenticated=authenticated,
+                            retry_on_conflict=retry_on_conflict,
+                            _allow_auth_retry=False,
+                        )
+                    body_text = await resp.text()
+                    raise FlaschenpostAuthError(
+                        f"{method} {path_or_url} unauthorized (HTTP {resp.status}): "
+                        f"{body_text[:250]}"
                     )
 
                 if resp.status == 409 and attempt + 1 < conflict_attempts:
@@ -982,8 +1009,12 @@ class FlaschenpostApiClient:
                     )
 
                 content_type = resp.headers.get("Content-Type", "")
-                if "json" in content_type:
+                if "json" in content_type.lower():
                     return await resp.json()
+                if "text/html" in content_type.lower():
+                    raise FlaschenpostError(
+                        f"{method} {path_or_url} returned HTML instead of JSON (HTTP {resp.status})"
+                    )
                 text = await resp.text()
                 return text
 
@@ -994,18 +1025,24 @@ class FlaschenpostApiClient:
     # -------------------------------------------------------------------------
 
     async def async_get_my_account(self) -> dict[str, Any]:
-        """Fetch customer profile and saved addresses (`GET /api/v2/myaccount`)."""
-        data: dict[str, Any] = await self._request("GET", "/api/v2/myaccount")
+        """Fetch customer profile and saved addresses (`GET /api/myaccount`)."""
+        data: dict[str, Any] = await self._request("GET", "/api/myaccount")
+        if isinstance(data, dict) and not self._web_user_guid:
+            guid = data.get("externalId") or (
+                ((data.get("custom") or {}).get("fields") or {}).get("WebUserId")
+            )
+            if guid:
+                self._web_user_guid = str(guid)
         return data
 
     async def async_get_active_orders(self, offset: int = 0) -> dict[str, Any]:
-        """Fetch active in-progress orders (`GET /api/v2/myaccount/order/active/{offset}`)."""
-        return await self._request("GET", f"/api/v2/myaccount/order/active/{offset}")
+        """Fetch active in-progress orders (`GET /api/myaccount/order/active/{offset}`)."""
+        return await self._request("GET", f"/api/myaccount/order/active/{offset}")
 
     async def async_get_order_tracking(self, order_id: str) -> dict[str, Any]:
         """Fetch live delivery tracking details for an order."""
         return await self._request(
-            "GET", f"/api/v2/myaccount/order/tracking/{order_id}"
+            "GET", f"/api/myaccount/order/tracking/{order_id}"
         )
 
     async def async_get_past_orders(
@@ -1017,7 +1054,7 @@ class FlaschenpostApiClient:
         frm = quote(start.strftime("%a, %d %b %Y %H:%M:%S GMT"))
         unt = quote(now.strftime("%a, %d %b %Y %H:%M:%S GMT"))
         return await self._request(
-            "GET", f"/api/v2/myaccount/order/history/{frm}/{unt}/{offset}"
+            "GET", f"/api/myaccount/order/history/{frm}/{unt}/{offset}"
         )
 
     async def async_get_all_past_orders(
@@ -1046,8 +1083,8 @@ class FlaschenpostApiClient:
     # -------------------------------------------------------------------------
 
     async def async_get_cart(self) -> dict[str, Any]:
-        """Fetch active shopping cart (`GET /webshop-cart-api/api/v4/cart`)."""
-        cart: dict[str, Any] = await self._request("GET", "/webshop-cart-api/api/v4/cart")
+        """Fetch active shopping cart (`GET /webshop-cart-api/api/v3/cart`)."""
+        cart: dict[str, Any] = await self._request("GET", "/webshop-cart-api/api/v3/cart")
         self._update_cart_metadata(cart)
         return cart
 
@@ -1130,7 +1167,7 @@ class FlaschenpostApiClient:
         coords = f"{latitude}, {longitude}"
         res = await self._request(
             "GET",
-            f"/webshop-checkout-api/api/v2/address/isInPolygonDeliveryArea/{coords}",
+            f"/webshop-checkout-api/api/v1/address/isInPolygonDeliveryArea/{coords}",
             authenticated=False,
         )
         return bool(res)
@@ -1139,7 +1176,7 @@ class FlaschenpostApiClient:
         """Trigger backend recalculation of cart polygon properties and update warehouse id."""
         cart: dict[str, Any] = await self._request(
             "PATCH",
-            "/webshop-cart-api/api/v4/refreshPolygonProperties",
+            "/webshop-cart-api/api/v3/refreshPolygonProperties",
             json_body={},
             retry_on_conflict=True,
         )
@@ -1160,7 +1197,7 @@ class FlaschenpostApiClient:
         ]
         cart: dict[str, Any] = await self._request(
             "POST",
-            "/webshop-cart-api/api/v4/addCartPositions",
+            "/webshop-cart-api/api/v3/addCartPositions",
             json_body={"positions": normalized},
             retry_on_conflict=True,
         )
@@ -1173,7 +1210,7 @@ class FlaschenpostApiClient:
         """Execute Commercetools update actions on cart (`POST /cart`)."""
         cart: dict[str, Any] = await self._request(
             "POST",
-            "/webshop-cart-api/api/v4/cart",
+            "/webshop-cart-api/api/v3/cart",
             json_body={"actions": actions},
             retry_on_conflict=True,
         )
@@ -2022,6 +2059,8 @@ class FlaschenpostApiClient:
         """Fetch customer's personal favorite products ("Meine Getränke")."""
         if not self._web_user_guid:
             await self.async_login()
+        if not self._web_user_guid:
+            await self.async_get_my_account()
         wh_id = self._warehouse_id
         if not wh_id:
             await self.async_get_cart()
@@ -2292,7 +2331,7 @@ class FlaschenpostApiClient:
 
         stock_res = await self._request(
             "POST",
-            "/webshop-checkout-api/api/v2/checkout/validatestock",
+            "/webshop-checkout-api/api/v1/checkout/validatestock",
             params={"cartId": cart_id},
             json_body={},
         )
@@ -2458,7 +2497,7 @@ class FlaschenpostApiClient:
 
                 await self._request(
                     "POST",
-                    "/webshop-checkout-api/api/v2/checkout/init",
+                    "/webshop-checkout-api/api/v1/checkout/init",
                     json_body={"cartId": cart_id, "paymentId": payment_id},
                 )
 
@@ -2488,7 +2527,7 @@ class FlaschenpostApiClient:
 
             await self._request(
                 "POST",
-                "/webshop-checkout-api/api/v2/checkout/init",
+                "/webshop-checkout-api/api/v1/checkout/init",
                 json_body={"cartId": cart_id, "paymentId": payment_id},
             )
 
@@ -2514,7 +2553,7 @@ class FlaschenpostApiClient:
 
             await self._request(
                 "POST",
-                "/webshop-checkout-api/api/v2/checkout/init",
+                "/webshop-checkout-api/api/v1/checkout/init",
                 json_body={"cartId": cart_id, "paymentId": payment_id},
             )
 
@@ -2563,18 +2602,11 @@ class FlaschenpostApiClient:
                         f"SEPA Direct Debit authorization rejected: {auth_res}"
                     )
 
-        try:
-            result: dict[str, Any] = await self._request(
-                "POST",
-                "/webshop-checkout-api/api/v1/checkout/complete",
-                json_body={"cartId": cart_id},
-            )
-        except Exception:
-            result = await self._request(
-                "POST",
-                "/webshop-checkout-api/api/v2/checkout/complete",
-                json_body={"cartId": cart_id},
-            )
+        result: dict[str, Any] = await self._request(
+            "POST",
+            "/webshop-checkout-api/api/v1/checkout/complete",
+            json_body={"cartId": cart_id},
+        )
         return result.get("order") or result
 
     async def async_complete_3ds_order(
@@ -2596,16 +2628,9 @@ class FlaschenpostApiClient:
                 f"Credit card 3DS authorization failed ({auth_res.get('state', 'Unknown')})"
             )
 
-        try:
-            result: dict[str, Any] = await self._request(
-                "POST",
-                "/webshop-checkout-api/api/v1/checkout/complete",
-                json_body={"cartId": cart_id},
-            )
-        except Exception:
-            result = await self._request(
-                "POST",
-                "/webshop-checkout-api/api/v2/checkout/complete",
-                json_body={"cartId": cart_id},
-            )
+        result: dict[str, Any] = await self._request(
+            "POST",
+            "/webshop-checkout-api/api/v1/checkout/complete",
+            json_body={"cartId": cart_id},
+        )
         return result.get("order") or result

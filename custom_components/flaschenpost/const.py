@@ -7,7 +7,7 @@ from datetime import timedelta
 DOMAIN = "flaschenpost"
 
 BASE_URL = "https://www.flaschenpost.de"
-FRONTEND_VERSION = "v-2026-10-29t08:40:30.097z"
+FRONTEND_VERSION = "v-2026-12-08t19:43:23.931z"
 APP_USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36 "
@@ -105,4 +105,3 @@ SERVICE_DELETE_COUPON = "delete_coupon"
 SERVICE_COMPLETE_3DS_ORDER = "complete_3ds_order"
 
 DEFAULT_ITEM_WEIGHT: float = 1.0
-
