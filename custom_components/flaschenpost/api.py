@@ -1079,8 +1079,9 @@ class FlaschenpostApiClient:
 
     def _collect_cookies(self) -> dict[str, str]:
         cookies = dict(self._restored_cookies)
-        if self._session and getattr(self._session, "cookie_jar", None):
-            for cookie in self._session.cookie_jar:
+        jar = getattr(self._session, "cookie_jar", None) if self._session is not None else None
+        if jar is not None:
+            for cookie in jar:
                 key = getattr(cookie, "key", None)
                 val = getattr(cookie, "value", None)
                 if key and val is not None:
@@ -1106,10 +1107,9 @@ class FlaschenpostApiClient:
             return
         clean = {str(k): str(v) for k, v in cookies.items() if k and v is not None}
         self._restored_cookies.update(clean)
-        if self._session and getattr(self._session, "cookie_jar", None):
-            jar = self._session.cookie_jar
-            if hasattr(jar, "update_cookies"):
-                jar.update_cookies(clean, response_url=URL(f"{self._base_url}/"))
+        jar = getattr(self._session, "cookie_jar", None) if self._session is not None else None
+        if jar is not None and hasattr(jar, "update_cookies"):
+            jar.update_cookies(clean, response_url=URL(f"{self._base_url}/"))
 
     def export_session_state(self) -> dict[str, Any]:
         """Export tokens, cookies, and lockout state for persistence."""

@@ -4364,6 +4364,23 @@ class TestFlaschenpostHelpers(unittest.TestCase):
             self.assertEqual(client3.web_user_guid, "guid-recovered")
             self.assertEqual(manual_login_hits, 0)
 
+            # Verify real empty aiohttp.CookieJar (which is falsy when len==0!) receives cookies
+            import aiohttp
+
+            real_jar = aiohttp.CookieJar()
+            self.assertFalse(bool(real_jar))
+            real_client = FlaschenpostApiClient(
+                "u@example.com",
+                "pw",
+                session=types.SimpleNamespace(cookie_jar=real_jar, closed=False),  # type: ignore[arg-type]
+            )
+            real_client._apply_cookies_to_jar({".AspNetCore.Cookies": "live-cookie"})
+            self.assertTrue(bool(real_jar))
+            self.assertEqual(
+                real_client._collect_cookies().get(".AspNetCore.Cookies"),
+                "live-cookie",
+            )
+
         asyncio.run(_run())
 
     def test_coordinator_cloudflare_repair_pause_and_resume(self) -> None:
