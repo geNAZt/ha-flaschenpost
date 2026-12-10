@@ -4874,6 +4874,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
             events = cdp.pop_events()
             self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["method"], "Network.responseReceived")
+            self.assertEqual(cdp.pop_events(), [])
         finally:
             server_done.set()
             cdp.close()

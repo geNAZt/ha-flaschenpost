@@ -505,40 +505,49 @@ class _CdpClient:
         if expected_accept.encode("ascii") not in header_bytes:
             raise ConnectionError("Invalid Sec-WebSocket-Accept header from browser")
 
-    def _recv_exact(self, n: int) -> bytes:
+    def _ensure_bytes(self, n: int, timeout: float) -> None:
+        self._sock.settimeout(timeout)
         while len(self._buf) < n:
             chunk = self._sock.recv(max(4096, n - len(self._buf)))
             if not chunk:
                 raise ConnectionError("Browser closed CDP WebSocket")
             self._buf.extend(chunk)
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
 
-    def _read_frame(self) -> tuple[bool, int, bytes]:
-        b0, b1 = self._recv_exact(2)
+    def _read_frame(self, timeout: float) -> tuple[bool, int, bytes]:
+        self._ensure_bytes(2, timeout)
+        b0, b1 = self._buf[0], self._buf[1]
         fin = bool(b0 & 0x80)
         opcode = b0 & 0x0F
         masked = bool(b1 & 0x80)
         length = b1 & 0x7F
+        offset = 2
         if length == 126:
-            length = struct.unpack("!H", self._recv_exact(2))[0]
+            self._ensure_bytes(offset + 2, 5.0)
+            length = struct.unpack("!H", self._buf[offset : offset + 2])[0]
+            offset += 2
         elif length == 127:
-            length = struct.unpack("!Q", self._recv_exact(8))[0]
-        mask = self._recv_exact(4) if masked else b""
-        payload = self._recv_exact(length)
+            self._ensure_bytes(offset + 8, 5.0)
+            length = struct.unpack("!Q", self._buf[offset : offset + 8])[0]
+            offset += 8
+        mask_len = 4 if masked else 0
+        total = offset + mask_len + length
+        self._ensure_bytes(total, 5.0)
+        mask = bytes(self._buf[offset : offset + mask_len]) if masked else b""
+        payload_start = offset + mask_len
+        payload = bytes(self._buf[payload_start:total])
+        del self._buf[:total]
         if masked:
             payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         return fin, opcode, payload
 
     def recv_json(self, timeout: float = 0.25) -> dict[str, Any] | None:
         """Read one WebSocket JSON message, returning None on timeout."""
-        self._sock.settimeout(timeout)
         fragments: list[bytes] = []
         while True:
+            frame_timeout = 5.0 if fragments else timeout
             try:
-                fin, opcode, payload = self._read_frame()
-            except TimeoutError:
+                fin, opcode, payload = self._read_frame(frame_timeout)
+            except (TimeoutError, socket.timeout):
                 if not fragments:
                     return None
                 continue
@@ -748,7 +757,13 @@ def main() -> int:
                 print("Browser was closed before login completed.", file=sys.stderr)
                 return 1
 
-            for evt in cdp.pop_events():
+            try:
+                events = cdp.pop_events()
+            except ConnectionError:
+                print("Browser was closed before login completed.", file=sys.stderr)
+                return 1
+
+            for evt in events:
                 method = evt.get("method")
                 params = evt.get("params") or {}
                 if method == "Network.responseReceived":
