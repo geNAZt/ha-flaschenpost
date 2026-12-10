@@ -1,7 +1,7 @@
 /**
  * Flaschenpost Interactive Shopping List Panel & Lovelace Card
  * Custom Web Component for Home Assistant
- * Version: 2.0.4
+ * Version: 2.2.0
  */
 
 class FlaschenpostView extends HTMLElement {
@@ -39,6 +39,10 @@ class FlaschenpostView extends HTMLElement {
     this._buyLoading = false;
     this._coupons = [];
     this._showCouponModal = false;
+    this._skuCustomAmounts = [];
+    this._customUnits = [];
+    this._showCustomAmountModal = false;
+    this._customAmountPrefill = null;
     this._actionMessage = null;
     this._nextUpdate = null;
     this._lastUpdated = null;
@@ -85,11 +89,13 @@ class FlaschenpostView extends HTMLElement {
       this._fetchCategories(),
       this._fetchCart(),
       this._fetchCoupons(),
+      this._fetchSkuCustomAmounts(),
     ]);
     this._updateCartUi();
     this._updateTabsUi();
     this._updateListItemsUi();
     this._updateCategoryOptionsUi();
+    this._updateUnitOptionsUi();
   }
 
   async _fetchLists() {
@@ -191,6 +197,108 @@ class FlaschenpostView extends HTMLElement {
     }
   }
 
+  _escapeHtml(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  _formatAmountDe(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return String(val ?? "");
+    if (Math.abs(num - Math.round(num)) < 1e-6) return String(Math.round(num));
+    return num.toFixed(3).replace(/0+$/, "").replace(/\.$/, "").replace(".", ",");
+  }
+
+  async _fetchSkuCustomAmounts() {
+    if (!this._hass) return;
+    try {
+      const resp = await this._hass.callWS({ type: "flaschenpost/get_sku_custom_amounts" });
+      if (resp) {
+        this._skuCustomAmounts = resp.custom_amounts || [];
+        this._customUnits = resp.custom_units || [];
+        this._updateUnitOptionsUi();
+        this._updateCartUi();
+      }
+    } catch (err) {
+      console.warn("Failed to fetch SKU custom amounts:", err);
+    }
+  }
+
+  async _saveSkuCustomAmount(articleId, amount, unit, productName = "") {
+    if (!this._hass) return;
+    const aid = parseInt(articleId, 10);
+    const amt = parseFloat(String(amount).replace(",", "."));
+    const cleanUnit = (unit || "").trim();
+    if (!aid || aid <= 0) {
+      this._showToast("Bitte eine gültige SKU (Article-ID) angeben.", true);
+      return;
+    }
+    if (!amt || amt <= 0) {
+      this._showToast("Bitte eine gültige Menge > 0 angeben.", true);
+      return;
+    }
+    if (!cleanUnit) {
+      this._showToast("Bitte eine Einheit angeben (z. B. Stück, Röhren, Scheiben, g).", true);
+      return;
+    }
+    try {
+      const resp = await this._hass.callWS({
+        type: "flaschenpost/set_sku_custom_amount",
+        article_id: aid,
+        amount: amt,
+        unit: cleanUnit,
+        product_name: (productName || "").trim(),
+      });
+      if (resp) {
+        this._skuCustomAmounts = resp.custom_amounts || [];
+        this._customUnits = resp.custom_units || [];
+      }
+      this._customAmountPrefill = null;
+      this._updateUnitOptionsUi();
+      this._updateCartUi();
+      this._updateModalsUi();
+      this._showToast(`SKU #${aid}: 1 Packung = ${this._formatAmountDe(amt)} ${cleanUnit} gespeichert!`);
+      if (this._query && this._query.trim()) {
+        await this._executeSearch();
+      }
+    } catch (err) {
+      this._showToast(`Fehler beim Speichern: ${err.message || err}`, true);
+    }
+  }
+
+  async _deleteSkuCustomAmount(entryId) {
+    if (!this._hass || !entryId) return;
+    try {
+      const resp = await this._hass.callWS({
+        type: "flaschenpost/delete_sku_custom_amount",
+        entry_id: Number(entryId),
+      });
+      if (resp) {
+        this._skuCustomAmounts = resp.custom_amounts || [];
+        this._customUnits = resp.custom_units || [];
+      }
+      this._updateUnitOptionsUi();
+      this._updateCartUi();
+      this._updateModalsUi();
+      this._showToast("SKU-Einheit entfernt.");
+      if (this._query && this._query.trim()) {
+        await this._executeSearch();
+      }
+    } catch (err) {
+      this._showToast(`Fehler beim Löschen: ${err.message || err}`, true);
+    }
+  }
+
+  _openCustomAmountModal(prefill = null) {
+    this._customAmountPrefill = prefill;
+    this._showCustomAmountModal = true;
+    this._updateModalsUi();
+  }
+
   _getInitialCountdownText() {
     if (this._isRefreshing) return "Aktualisiere...";
     if (!this._nextUpdate) return "Update...";
@@ -288,8 +396,16 @@ class FlaschenpostView extends HTMLElement {
 
     try {
       let amountPrefix = null;
-      if (this._unit !== "x" || (this._amount && Number(this._amount) > 1)) {
-        amountPrefix = `${this._amount}${this._unit === "x" ? "x" : this._unit}`;
+      if (this._unit === "x") {
+        if (this._amount && Number(this._amount) > 1) {
+          amountPrefix = `${this._amount}x`;
+        }
+      } else if (this._unit === "Packung") {
+        amountPrefix = `${this._amount} ${Number(this._amount) === 1 ? "Packung" : "Packungen"}`;
+      } else if (["g", "kg", "ml", "L"].includes(this._unit)) {
+        amountPrefix = `${this._amount}${this._unit}`;
+      } else {
+        amountPrefix = `${this._amount} ${this._unit}`;
       }
 
       const resp = await this._hass.callWS({
@@ -459,11 +575,20 @@ class FlaschenpostView extends HTMLElement {
     } else if (item.unit_type === "crate") {
       this._amount = Math.round(item.target_amount_base);
       this._unit = "Kiste";
+    } else if (item.unit_type === "pack") {
+      this._amount = Math.round(item.target_amount_base);
+      this._unit = "Packung";
+    } else if (item.unit_type && item.unit_type.startsWith("custom:")) {
+      const rawCustom = item.unit_type.slice("custom:".length);
+      const matched = (this._customUnits || []).find((u) => u.toLowerCase() === rawCustom.toLowerCase());
+      this._amount = item.target_amount_base || 1;
+      this._unit = matched || rawCustom;
     } else {
       this._amount = item.quantity || 1;
       this._unit = "x";
     }
 
+    this._updateUnitOptionsUi();
     this._updateBuilderUi();
     this._triggerSearchDebounced();
     const searchInput = this.shadowRoot.getElementById("search-input");
@@ -770,7 +895,7 @@ class FlaschenpostView extends HTMLElement {
             ${w.quantity}x ${w.product ? w.product.name : ""} (<a href="${w.product_url || (w.product && w.product.product_url) || (w.slug ? `https://www.flaschenpost.de/p/${w.slug}` : (w.product && w.product.slug ? `https://www.flaschenpost.de/p/${w.product.slug}` : `https://www.flaschenpost.de/p/${w.article_id}`))}" target="_blank" rel="noopener noreferrer" class="sku-link" title="Auf flaschenpost.de öffnen">#${w.article_id} ↗</a>)
           </div>
           <div style="font-size: 0.88rem; color: #555; margin-top: 2px;">
-            Geliefert: <strong>${w.delivered_amount_base || ""}</strong> für <strong>${(w.line_total_eur || 0).toFixed(2)} €</strong>
+            Geliefert: <strong>${this._escapeHtml(w.delivered_amount || w.delivered_amount_base || "")}</strong> für <strong>${(w.line_total_eur || 0).toFixed(2)} €</strong>
             (${priceMetric}${winnerCats !== "—" ? `, Kategorie: <em>${winnerCats}</em>` : ""})
           </div>
         </div>
@@ -803,6 +928,18 @@ class FlaschenpostView extends HTMLElement {
                 .map((c) => {
                   const isWinner = this._preview.winner && this._preview.winner.article_id === c.article_id;
                   const candCats = (c.categories || []).join(" > ") || "—";
+                  const skuCustoms = (c.custom_amounts && c.custom_amounts.length > 0)
+                    ? c.custom_amounts
+                    : (this._skuCustomAmounts || []).filter((e) => Number(e.article_id) === Number(c.article_id));
+                  const customBadgesHtml = skuCustoms
+                    .map(
+                      (ce) =>
+                        `<span class="badge-custom-unit" title="Benutzerdefinierter Packungsinhalt">⚖️ ${this._formatAmountDe(ce.amount)} ${this._escapeHtml(ce.unit)}/Pack</span>`
+                    )
+                    .join(" ");
+                  const customBtnLabel = skuCustoms.length > 0
+                    ? `⚖️ ${this._formatAmountDe(skuCustoms[0].amount)} ${this._escapeHtml(skuCustoms[0].unit)}`
+                    : "⚖️ Inhalt";
                   return `
                   <tr>
                     <td>
@@ -811,13 +948,16 @@ class FlaschenpostView extends HTMLElement {
                       </a>
                     </td>
                     <td>
-                      <strong>${c.name}</strong>
+                      <strong>${this._escapeHtml(c.name)}</strong>
                       ${c.tier_applied ? `<span class="badge-mengenrabatt" title="Günstigerer Mengenrabatt greift">Mengenrabatt</span>` : ""}
                     </td>
-                    <td><span style="font-size:0.78rem; color:#666;">${candCats}</span></td>
-                    <td>${c.description || "1x"} (${Number(c.price_eur || 0).toFixed(2)} €)</td>
-                    <td><strong>${c.base_metric || "-"}</strong></td>
-                    <td>${c.packs}x (${c.delivered_amount}) = <strong>${Number(c.line_total_eur || 0).toFixed(2)} €</strong></td>
+                    <td><span style="font-size:0.78rem; color:#666;">${this._escapeHtml(candCats)}</span></td>
+                    <td>
+                      <div>${this._escapeHtml(c.description || "1x")} (${Number(c.price_eur || 0).toFixed(2)} €)</div>
+                      ${customBadgesHtml ? `<div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:4px;">${customBadgesHtml}</div>` : ""}
+                    </td>
+                    <td><strong>${this._escapeHtml(c.base_metric || "-")}</strong></td>
+                    <td>${c.packs}x (${this._escapeHtml(c.delivered_amount)}) = <strong>${Number(c.line_total_eur || 0).toFixed(2)} €</strong></td>
                     <td>
                       ${
                         isWinner
@@ -829,8 +969,11 @@ class FlaschenpostView extends HTMLElement {
                     </td>
                     <td>
                       <div style="display:flex; flex-direction:column; gap:4px;">
-                        <button class="btn-outline btn-pin-sku" data-sku-summary="${c.pinned_summary}" style="font-size:0.75rem; padding:4px 8px;" title="Genau diese SKU pinnen">
+                        <button class="btn-outline btn-pin-sku" data-sku-summary="${this._escapeHtml(c.pinned_summary)}" style="font-size:0.75rem; padding:4px 8px;" title="Genau diese SKU pinnen">
                           📌 SKU #${c.article_id}
+                        </button>
+                        <button class="btn-outline btn-sku-custom" data-article-id="${c.article_id}" data-product-name="${this._escapeHtml(c.name || "")}" style="font-size:0.75rem; padding:4px 8px;" title="Packungsinhalt / Custom Unit für diese SKU hinterlegen">
+                          ${customBtnLabel}
                         </button>
                       </div>
                     </td>
@@ -865,6 +1008,19 @@ class FlaschenpostView extends HTMLElement {
     root.querySelectorAll("#preview-container .btn-pin-sku[data-sku-summary]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this._addItemToList(btn.dataset.skuSummary);
+      });
+    });
+    root.querySelectorAll("#preview-container .btn-sku-custom[data-article-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const aid = parseInt(btn.dataset.articleId, 10);
+        const pname = btn.dataset.productName || "";
+        const existing = (this._skuCustomAmounts || []).find((e) => Number(e.article_id) === aid);
+        this._openCustomAmountModal({
+          article_id: aid,
+          product_name: pname || (existing ? existing.product_name : ""),
+          amount: existing ? existing.amount : "",
+          unit: existing ? existing.unit : (this._unit && !["x", "Packung"].includes(this._unit) ? this._unit : "Stück"),
+        });
       });
     });
   }
@@ -921,6 +1077,7 @@ class FlaschenpostView extends HTMLElement {
         </div>
       </div>
       <div class="cart-actions">
+        <button class="btn-outline" id="btn-custom-amounts-modal" title="Packungsinhalte & eigene Einheiten pro SKU verwalten">⚖️ SKU-Einheiten${(this._skuCustomAmounts || []).length > 0 ? ` (${this._skuCustomAmounts.length})` : ""}</button>
         <button class="btn-outline" id="btn-coupon-modal" title="Gutscheincode eingeben">${activeCouponLabel}</button>
         <button class="btn-outline" id="btn-dryrun-cart">🔍 Live Vorschau</button>
         <button class="btn-primary" id="btn-sync-cart">📥 In Warenkorb</button>
@@ -941,6 +1098,13 @@ class FlaschenpostView extends HTMLElement {
     const btnSyncCart = container.querySelector("#btn-sync-cart");
     if (btnSyncCart) {
       btnSyncCart.addEventListener("click", () => this._syncToCart(false));
+    }
+
+    const btnCustomAmounts = container.querySelector("#btn-custom-amounts-modal");
+    if (btnCustomAmounts) {
+      btnCustomAmounts.addEventListener("click", () => {
+        this._openCustomAmountModal(null);
+      });
     }
 
     const btnCoupon = container.querySelector("#btn-coupon-modal");
@@ -1226,6 +1390,39 @@ class FlaschenpostView extends HTMLElement {
     catSelect.value = this._category || "";
   }
 
+  _updateUnitOptionsUi() {
+    const root = this.shadowRoot;
+    if (!root) return;
+    const unitSelect = root.getElementById("unit-select");
+    if (!unitSelect) return;
+
+    const builtinUnits = [
+      { value: "x", label: "x (Stück)" },
+      { value: "Packung", label: "Packung (Pack)" },
+      { value: "g", label: "g (Gramm)" },
+      { value: "kg", label: "kg (Kilogramm)" },
+      { value: "ml", label: "ml (Milliliter)" },
+      { value: "L", label: "L (Liter)" },
+      { value: "Kiste", label: "Kiste(n)" },
+    ];
+    const builtinSet = new Set(builtinUnits.map((u) => u.value));
+    const customList = [...(this._customUnits || [])];
+    if (this._unit && !builtinSet.has(this._unit) && !customList.some((u) => u.toLowerCase() === this._unit.toLowerCase())) {
+      customList.push(this._unit);
+    }
+
+    let html = builtinUnits
+      .map((u) => `<option value="${this._escapeHtml(u.value)}" ${this._unit === u.value ? "selected" : ""}>${this._escapeHtml(u.label)}</option>`)
+      .join("");
+    if (customList.length > 0) {
+      html += `<optgroup label="Eigene SKU-Einheiten">${customList
+        .map((u) => `<option value="${this._escapeHtml(u)}" ${this._unit === u ? "selected" : ""}>${this._escapeHtml(u)}</option>`)
+        .join("")}</optgroup>`;
+    }
+    unitSelect.innerHTML = html;
+    unitSelect.value = this._unit || "x";
+  }
+
   _updateBuilderUi() {
     const root = this.shadowRoot;
     if (!root) return;
@@ -1462,7 +1659,158 @@ class FlaschenpostView extends HTMLElement {
       `;
     }
 
-    container.innerHTML = `${dryRunHtml}${buyHtml}${couponHtml}`;
+    let customAmountsHtml = "";
+    if (this._showCustomAmountModal) {
+      const prefill = this._customAmountPrefill || {};
+      const entries = this._skuCustomAmounts || [];
+      const suggestedUnits = Array.from(
+        new Set([
+          "Stück",
+          "Röhren",
+          "Scheiben",
+          "Portionen",
+          "Rollen",
+          "Beutel",
+          "Blatt",
+          "Tabs",
+          "g",
+          "kg",
+          "ml",
+          "L",
+          ...(this._customUnits || []),
+        ])
+      );
+
+      customAmountsHtml = `
+        <div class="modal-overlay" id="modal-overlay-custom-amounts">
+          <div class="modal-box">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+              <h2 style="margin: 0; font-size: 1.25rem; color: var(--primary-text-color, #212121);">⚖️ SKU Custom Units & Packungsmengen</h2>
+              <button class="btn-outline" id="btn-close-custom-amounts">✕</button>
+            </div>
+
+            <p style="font-size: 0.88rem; color: var(--secondary-text-color, #666); margin-top: 0; margin-bottom: 16px;">
+              Hinterlege pro SKU wie viele Einheiten in <strong>1 Packung</strong> enthalten sind (z. B. <code>8 Stück</code> oder <code>8 Röhren</code> bei Cannelloni). Bei einer Suche nach <code>16 Cannelloni</code> werden dann automatisch <strong>2 Packungen</strong> aufgelöst.
+            </p>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px;">
+              <div>
+                <label for="input-custom-sku">SKU (Article-ID)</label>
+                <input type="number" id="input-custom-sku" min="1" step="1" placeholder="z. B. 12345" value="${this._escapeHtml(prefill.article_id ?? "")}" />
+              </div>
+              <div>
+                <label for="input-custom-amount">Menge / Packung</label>
+                <input type="number" id="input-custom-amount" min="0.01" step="any" placeholder="z. B. 8" value="${this._escapeHtml(prefill.amount ?? "")}" />
+              </div>
+              <div>
+                <label for="input-custom-unit">Einheit</label>
+                <input type="text" id="input-custom-unit" list="custom-unit-suggestions" placeholder="z. B. Stück, Röhren, g" value="${this._escapeHtml(prefill.unit ?? "Stück")}" />
+                <datalist id="custom-unit-suggestions">
+                  ${suggestedUnits.map((u) => `<option value="${this._escapeHtml(u)}"></option>`).join("")}
+                </datalist>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 8px; margin-bottom: 20px; align-items: flex-end; flex-wrap: wrap;">
+              <div style="flex: 1; min-width: 200px;">
+                <label for="input-custom-name">Produktname (optional, für Übersicht)</label>
+                <input type="text" id="input-custom-name" placeholder="z. B. Barilla Cannelloni" value="${this._escapeHtml(prefill.product_name ?? "")}" />
+              </div>
+              <button class="btn-primary" id="btn-save-custom-amount" style="height: 40px;">💾 Speichern</button>
+            </div>
+
+            <div style="font-size: 0.98rem; font-weight: 600; margin-bottom: 8px;">
+              Hinterlegte SKU-Einheiten (${entries.length})
+            </div>
+
+            ${entries.length === 0 ? `
+              <div style="padding: 14px; background: var(--secondary-background-color, #f9f9f9); border-radius: 8px; color: #888; font-size: 0.88rem;">
+                Noch keine Custom Units hinterlegt. Du kannst sie hier oder direkt über den Button <strong>⚖️ Inhalt</strong> in der Live-Suche eintragen.
+              </div>
+            ` : `
+              <div style="display: flex; flex-direction: column; gap: 8px; max-height: 35vh; overflow-y: auto;">
+                ${entries.map((e) => `
+                  <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 14px; background: var(--secondary-background-color, #f8f9fa); border: 1px solid var(--divider-color, #e0e0e0); border-radius: 8px;">
+                    <div>
+                      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <code>#${e.article_id}</code>
+                        <strong>${this._escapeHtml(e.product_name || `SKU #${e.article_id}`)}</strong>
+                        <span class="badge-custom-unit">1 Packung = ${this._formatAmountDe(e.amount)} ${this._escapeHtml(e.unit)}</span>
+                      </div>
+                    </div>
+                    <div style="display: flex; gap: 6px; flex-shrink: 0;">
+                      <button class="btn-outline btn-edit-custom-amount" data-article-id="${e.article_id}" data-amount="${e.amount}" data-unit="${this._escapeHtml(e.unit)}" data-product-name="${this._escapeHtml(e.product_name || "")}" style="padding: 4px 8px; font-size: 0.8rem;" title="Bearbeiten">✏️</button>
+                      <button class="btn-outline btn-delete-custom-amount" data-entry-id="${e.id}" style="padding: 4px 8px; font-size: 0.8rem; color: #c62828;" title="Entfernen">🗑️</button>
+                    </div>
+                  </div>
+                `).join("")}
+              </div>
+            `}
+
+            <div style="display: flex; justify-content: flex-end; margin-top: 20px;">
+              <button class="btn-secondary" id="btn-close-custom-amounts-footer">Schließen</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    container.innerHTML = `${dryRunHtml}${buyHtml}${couponHtml}${customAmountsHtml}`;
+
+    const closeCustomModal = () => {
+      this._showCustomAmountModal = false;
+      this._customAmountPrefill = null;
+      this._updateModalsUi();
+    };
+    const btnCloseCustom = container.querySelector("#btn-close-custom-amounts");
+    const btnCloseCustomFooter = container.querySelector("#btn-close-custom-amounts-footer");
+    if (btnCloseCustom) btnCloseCustom.addEventListener("click", closeCustomModal);
+    if (btnCloseCustomFooter) btnCloseCustomFooter.addEventListener("click", closeCustomModal);
+
+    const btnSaveCustom = container.querySelector("#btn-save-custom-amount");
+    const submitCustomForm = () => {
+      const skuEl = container.querySelector("#input-custom-sku");
+      const amtEl = container.querySelector("#input-custom-amount");
+      const unitEl = container.querySelector("#input-custom-unit");
+      const nameEl = container.querySelector("#input-custom-name");
+      this._saveSkuCustomAmount(
+        skuEl ? skuEl.value : "",
+        amtEl ? amtEl.value : "",
+        unitEl ? unitEl.value : "",
+        nameEl ? nameEl.value : ""
+      );
+    };
+    if (btnSaveCustom) {
+      btnSaveCustom.addEventListener("click", submitCustomForm);
+    }
+    ["#input-custom-sku", "#input-custom-amount", "#input-custom-unit", "#input-custom-name"].forEach((sel) => {
+      const el = container.querySelector(sel);
+      if (el) {
+        el.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submitCustomForm();
+          }
+        });
+      }
+    });
+
+    container.querySelectorAll(".btn-edit-custom-amount").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._openCustomAmountModal({
+          article_id: btn.dataset.articleId,
+          amount: btn.dataset.amount,
+          unit: btn.dataset.unit,
+          product_name: btn.dataset.productName || "",
+        });
+      });
+    });
+
+    container.querySelectorAll(".btn-delete-custom-amount").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._deleteSkuCustomAmount(btn.dataset.entryId);
+      });
+    });
 
     const btnCloseCoupon = container.querySelector("#btn-close-coupon");
     const btnCloseCouponFooter = container.querySelector("#btn-close-coupon-footer");
@@ -1870,6 +2218,17 @@ class FlaschenpostView extends HTMLElement {
           padding: 1px 6px;
           border-radius: 4px;
         }
+        .badge-custom-unit {
+          background: #ede7f6;
+          color: #512da8;
+          font-size: 0.72rem;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 4px;
+          display: inline-flex;
+          align-items: center;
+          gap: 3px;
+        }
         .badge-mengenrabatt {
           background: #e8f5e9;
           color: #2e7d32;
@@ -2085,7 +2444,8 @@ class FlaschenpostView extends HTMLElement {
             <div>
               <label for="unit-select">Einheit</label>
               <select id="unit-select">
-                <option value="x" selected>x (Stück / Packung)</option>
+                <option value="x" selected>x (Stück)</option>
+                <option value="Packung">Packung (Pack)</option>
                 <option value="g">g (Gramm)</option>
                 <option value="kg">kg (Kilogramm)</option>
                 <option value="ml">ml (Milliliter)</option>
@@ -2167,6 +2527,7 @@ class FlaschenpostView extends HTMLElement {
     this._updateTabsUi();
     this._updateListItemsUi();
     this._updateCategoryOptionsUi();
+    this._updateUnitOptionsUi();
     this._updateBuilderUi();
     this._updatePreview();
     this._updateModalsUi();
@@ -2274,6 +2635,7 @@ class FlaschenpostView extends HTMLElement {
     this._updateTabsUi();
     this._updateListItemsUi();
     this._updateCategoryOptionsUi();
+    this._updateUnitOptionsUi();
     this._updateBuilderUi();
     this._updatePreview();
     this._updateModalsUi();
@@ -2286,7 +2648,16 @@ class FlaschenpostView extends HTMLElement {
     } else {
       const q = this._buildCurrentQueryString();
       if (!q) return;
-      const amtPart = this._unit === "x" && Number(this._amount) <= 1 ? "" : `${this._amount}${this._unit === "x" ? "x" : this._unit} `;
+      let amtPart = "";
+      if (this._unit === "x") {
+        amtPart = Number(this._amount) <= 1 ? "" : `${this._amount}x `;
+      } else if (this._unit === "Packung") {
+        amtPart = `${this._amount} ${Number(this._amount) === 1 ? "Packung" : "Packungen"} `;
+      } else if (["g", "kg", "ml", "L"].includes(this._unit)) {
+        amtPart = `${this._amount}${this._unit} `;
+      } else {
+        amtPart = `${this._amount} ${this._unit} `;
+      }
       const catPart = this._category ? `${this._category}::` : "";
       const sortPart = this._sort && this._sort !== "price" ? ` [${this._sort}]` : "";
       summary = `${amtPart}${catPart}${q}${sortPart}`;

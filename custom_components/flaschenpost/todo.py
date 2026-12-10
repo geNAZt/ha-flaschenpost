@@ -75,7 +75,13 @@ class FlaschenpostCartTodoEntity(FlaschenpostEntity, TodoListEntity):
         return items
 
     async def async_create_todo_item(self, item: TodoItem) -> None:
-        spec = parse_shopping_item_spec(item.summary or "")
+        custom_units = (
+            self.coordinator.shopping_list.get_known_custom_units()
+            if getattr(self.coordinator, "shopping_list", None)
+            and hasattr(self.coordinator.shopping_list, "get_known_custom_units")
+            else None
+        )
+        spec = parse_shopping_item_spec(item.summary or "", custom_units=custom_units)
         desc_sort = resolve_sort_alias(item.description) if item.description else None
         sort_by = spec.sort_by or desc_sort
 

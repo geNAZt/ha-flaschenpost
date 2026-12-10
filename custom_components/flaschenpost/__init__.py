@@ -30,6 +30,7 @@ from .const import (
     ALL_PAYMENT_METHODS,
     AUTH_STORAGE_KEY_PREFIX,
     AUTH_STORAGE_VERSION,
+    CATALOG_CACHE_DEFAULT_MAX_AGE_HOURS,
     CONF_DEFAULT_PAYMENT,
     CONF_EMAIL,
     CONF_INITIAL_SHOPPING_LISTS,
@@ -47,19 +48,25 @@ from .const import (
     SERVICE_CREATE_NEW_CART,
     SERVICE_DELETE_COUPON,
     SERVICE_DELETE_SHOPPING_LIST,
+    SERVICE_DELETE_SKU_CUSTOM_AMOUNT,
+    SERVICE_GET_CATALOG,
     SERVICE_GET_CATEGORIES,
     SERVICE_GET_COUPONS,
     SERVICE_GET_FAVORITES,
     SERVICE_GET_PAYMENT_METHODS,
+    SERVICE_GET_PRODUCTS,
     SERVICE_GET_SHOPPING_LISTS,
+    SERVICE_GET_SKU_CUSTOM_AMOUNTS,
     SERVICE_GET_STORED_PAYMENT_ID,
     SERVICE_IMPORT_CART_TO_LIST,
     SERVICE_PLACE_ORDER,
     SERVICE_REORDER_LAST_ORDER,
+    SERVICE_RESOLVE_ITEMS,
     SERVICE_SAVE_SHOPPING_LIST,
     SERVICE_SEARCH_PRODUCTS,
     SERVICE_SELECT_DELIVERY_SLOT,
     SERVICE_SET_LIST_CONFIG,
+    SERVICE_SET_SKU_CUSTOM_AMOUNT,
     SERVICE_SYNC_LIST_TO_CART,
     SORT_OPTIONS,
     SORT_RELEVANCE,
@@ -93,6 +100,9 @@ PLATFORMS: list[Platform] = [
 ALL_SERVICES = (
     SERVICE_SEARCH_PRODUCTS,
     SERVICE_GET_CATEGORIES,
+    SERVICE_GET_CATALOG,
+    SERVICE_GET_PRODUCTS,
+    SERVICE_RESOLVE_ITEMS,
     SERVICE_GET_FAVORITES,
     SERVICE_CREATE_NEW_CART,
     SERVICE_ADD_TO_CART,
@@ -104,10 +114,17 @@ ALL_SERVICES = (
     SERVICE_REORDER_LAST_ORDER,
     SERVICE_SELECT_DELIVERY_SLOT,
     SERVICE_PLACE_ORDER,
+    SERVICE_COMPLETE_3DS_ORDER,
     SERVICE_IMPORT_CART_TO_LIST,
     SERVICE_SET_LIST_CONFIG,
     SERVICE_GET_STORED_PAYMENT_ID,
     SERVICE_GET_PAYMENT_METHODS,
+    SERVICE_ADD_COUPON,
+    SERVICE_GET_COUPONS,
+    SERVICE_DELETE_COUPON,
+    SERVICE_SET_SKU_CUSTOM_AMOUNT,
+    SERVICE_GET_SKU_CUSTOM_AMOUNTS,
+    SERVICE_DELETE_SKU_CUSTOM_AMOUNT,
 )
 
 
@@ -152,14 +169,66 @@ def _coerce_string_list(value: Any) -> list[str]:
     raise vol.Invalid("Expected a list of strings or newline-separated text")
 
 
-def _coerce_item_lines(value: Any) -> list[str]:
-    """Accept a YAML list of item lines or multiline text block."""
+def _coerce_int_list(value: Any) -> list[int]:
+    """Accept a single integer, a comma/newline-separated string, or a list of integers."""
+    raw_items: list[Any]
+    if isinstance(value, int) and not isinstance(value, bool):
+        raw_items = [value]
+    elif isinstance(value, str):
+        raw_items = [
+            p.strip()
+            for p in value.replace("\n", ",").split(",")
+            if p.strip()
+        ]
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        raise vol.Invalid("Expected a list of positive integer article IDs")
+
+    out: list[int] = []
+    for entry in raw_items:
+        if isinstance(entry, bool):
+            raise vol.Invalid(f"Invalid article_id '{entry}'")
+        try:
+            aid = int(entry)
+        except (TypeError, ValueError) as err:
+            raise vol.Invalid(f"Invalid article_id '{entry}'") from err
+        if aid <= 0:
+            raise vol.Invalid(f"article_id must be > 0, got {aid}")
+        out.append(aid)
+    if not out:
+        raise vol.Invalid("At least one article_id must be provided")
+    return list(dict.fromkeys(out))
+
+
+def _coerce_item_entries(value: Any) -> list[str | dict[str, Any]]:
+    """Accept a YAML list of item strings/structured dicts or a multiline text block."""
     if isinstance(value, str):
         lines = [line.strip().lstrip("-*•").strip() for line in value.splitlines()]
         return [ln for ln in lines if ln]
     if isinstance(value, (list, tuple)):
-        return [str(x).strip() for x in value if str(x).strip()]
-    raise vol.Invalid("Expected a list of item strings or multiline text")
+        out: list[str | dict[str, Any]] = []
+        for entry in value:
+            if isinstance(entry, dict):
+                has_target = any(
+                    str(entry.get(k) or "").strip() for k in ("summary", "query", "name")
+                ) or (
+                    entry.get("article_id") is not None
+                    and str(entry.get("article_id")).strip() != ""
+                )
+                if not has_target:
+                    raise vol.Invalid(
+                        "Structured item dict must provide 'query', 'summary', 'name', or 'article_id'"
+                    )
+                out.append(dict(entry))
+            else:
+                s = str(entry).strip()
+                if s:
+                    out.append(s)
+        return out
+    raise vol.Invalid(
+        "Expected a list of item strings/structured dicts or multiline text"
+    )
 
 
 async def _async_fetch_external_ha_todo_items(
@@ -212,7 +281,7 @@ async def _async_fetch_external_ha_todo_items(
 
 PANEL_URL_PATH = "flaschenpost"
 FRONTEND_URL = "/flaschenpost_static"
-PANEL_JS_VERSION = "2.1.0"
+PANEL_JS_VERSION = "2.2.0"
 
 
 async def _async_register_frontend_panel(hass: HomeAssistant) -> None:
@@ -459,31 +528,91 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def handle_search_products(call: ServiceCall) -> ServiceResponse:
         coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
-        raw_query: str = call.data["query"]
+        raw_query: str = str(call.data.get("query") or "")
         explicit_cat: str | None = call.data.get("category")
-        spec = parse_shopping_item_spec(raw_query)
-        eff_cat = explicit_cat or spec.category
-        eff_query = spec.query if spec.category else raw_query
-
-        results = await coord.client.async_search_products(
-            query=eff_query,
-            limit=call.data.get("limit", 10),
-            category=eff_cat,
-            name_contains=call.data.get("name_contains"),
-            sort_by=call.data.get("sort_by", SORT_RELEVANCE),
-            max_price_eur=call.data.get("max_price_eur"),
-            max_price_per_unit_eur=call.data.get("max_price_per_unit_eur"),
-            max_price_per_kg_eur=call.data.get("max_price_per_kg_eur"),
-            max_price_per_liter_eur=call.data.get("max_price_per_liter_eur"),
-            only_available=call.data.get("only_available", True),
-            only_crates=call.data.get("only_crates", False),
+        if not raw_query.strip() and not (explicit_cat and explicit_cat.strip()):
+            raise ServiceValidationError(
+                "Either 'query' or 'category' must be provided"
+            )
+        spec = (
+            parse_shopping_item_spec(
+                raw_query, custom_units=coord.shopping_list.get_known_custom_units()
+            )
+            if raw_query.strip()
+            else None
         )
-        return {"count": len(results), "results": results}
+        eff_cat = explicit_cat or (spec.category if spec else None)
+        eff_query = spec.query if (spec and spec.category) else raw_query
+
+        try:
+            results = await coord.client.async_search_products(
+                query=eff_query,
+                limit=call.data.get("limit", 10),
+                category=eff_cat,
+                name_contains=call.data.get("name_contains"),
+                sort_by=call.data.get("sort_by", SORT_RELEVANCE),
+                max_price_eur=call.data.get("max_price_eur"),
+                max_price_per_unit_eur=call.data.get("max_price_per_unit_eur"),
+                max_price_per_kg_eur=call.data.get("max_price_per_kg_eur"),
+                max_price_per_liter_eur=call.data.get("max_price_per_liter_eur"),
+                only_available=call.data.get("only_available", True),
+                only_crates=call.data.get("only_crates", False),
+                negative_keywords=call.data.get("negative_keywords"),
+            )
+        except FlaschenpostError as err:
+            raise HomeAssistantError(str(err)) from err
+        return {
+            "warehouse_id": coord.client.warehouse_id,
+            "count": len(results),
+            "results": results,
+        }
 
     async def handle_get_categories(call: ServiceCall) -> ServiceResponse:
         coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
         cats = await coord.client.async_get_categories()
         return {"warehouse_id": coord.client.warehouse_id, "categories": cats}
+
+    async def handle_get_catalog(call: ServiceCall) -> ServiceResponse:
+        coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
+        try:
+            return await coord.shopping_list.async_get_catalog(
+                categories=call.data.get("categories"),
+                exclude_subcategories=call.data.get("exclude_subcategories"),
+                subcategory_ids=call.data.get("subcategory_ids"),
+                only_available=call.data.get("only_available", False),
+                compact=call.data.get("compact", True),
+                force_refresh=call.data.get("force_refresh", False),
+                max_age_hours=float(
+                    call.data.get(
+                        "max_age_hours", CATALOG_CACHE_DEFAULT_MAX_AGE_HOURS
+                    )
+                ),
+            )
+        except FlaschenpostError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def handle_get_products(call: ServiceCall) -> ServiceResponse:
+        coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
+        try:
+            return await coord.shopping_list.async_get_products(
+                article_ids=call.data["article_ids"],
+                compact=call.data.get("compact", False),
+            )
+        except FlaschenpostError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def handle_resolve_items(call: ServiceCall) -> ServiceResponse:
+        coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
+        try:
+            return await coord.shopping_list.async_resolve_items(
+                items=call.data["items"],
+                default_sort_by=call.data.get("default_sort_by"),
+                include_alternatives=call.data.get("include_alternatives", False),
+                alternatives_limit=call.data.get("alternatives_limit", 5),
+                only_available=call.data.get("only_available", True),
+            )
+        except FlaschenpostError as err:
+            raise HomeAssistantError(str(err)) from err
 
     async def handle_get_favorites(call: ServiceCall) -> ServiceResponse:
         coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
@@ -527,7 +656,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 raise ServiceValidationError(
                     "Either 'article_id' or 'query' must be provided"
                 )
-            spec = parse_shopping_item_spec(query)
+            spec = parse_shopping_item_spec(query, custom_units=coord.shopping_list.get_known_custom_units())
             eff_cat = explicit_cat or spec.category
             if (
                 spec.unit_type != UNIT_TYPE_UNIT
@@ -606,7 +735,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def handle_save_shopping_list(call: ServiceCall) -> ServiceResponse:
         coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
         list_name: str = call.data["name"]
-        items: list[str] = call.data["items"]
+        items: list[str | dict[str, Any]] = call.data["items"]
         replace: bool = call.data.get("replace", True)
         sort_by: str | None = call.data.get("sort_by")
 
@@ -846,6 +975,53 @@ def _async_register_services(hass: HomeAssistant) -> None:
         deleted = await coord.shopping_list.async_delete_coupon(code)
         return {"code": code, "deleted": deleted}
 
+    async def handle_set_sku_custom_amount(call: ServiceCall) -> ServiceResponse:
+        """Store or update a custom unit & amount per pack for a specific SKU."""
+        coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
+        try:
+            entry = await coord.shopping_list.async_set_sku_custom_amount(
+                article_id=int(call.data["article_id"]),
+                amount=float(call.data["amount"]),
+                unit=str(call.data["unit"]),
+                product_name=str(call.data.get("product_name") or ""),
+            )
+        except ValueError as err:
+            raise ServiceValidationError(str(err)) from err
+        return {
+            "entry": entry,
+            "custom_units": coord.shopping_list.get_known_custom_units(),
+        }
+
+    async def handle_get_sku_custom_amounts(call: ServiceCall) -> ServiceResponse:
+        """Return stored custom SKU unit/amount overrides."""
+        coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
+        article_id = call.data.get("article_id")
+        entries = await coord.shopping_list.async_get_sku_custom_amounts(
+            article_id=int(article_id) if article_id is not None else None
+        )
+        return {
+            "custom_amounts": entries,
+            "custom_units": coord.shopping_list.get_known_custom_units(),
+        }
+
+    async def handle_delete_sku_custom_amount(call: ServiceCall) -> ServiceResponse:
+        """Delete a custom SKU unit/amount override."""
+        coord = _resolve_coordinator(hass, call.data.get("config_entry_id"))
+        entry_id = call.data.get("id")
+        article_id = call.data.get("article_id")
+        unit = call.data.get("unit")
+        if entry_id is None and article_id is None:
+            raise ServiceValidationError("Either 'id' or 'article_id' must be provided")
+        deleted = await coord.shopping_list.async_delete_sku_custom_amount(
+            entry_id=int(entry_id) if entry_id is not None else None,
+            article_id=int(article_id) if article_id is not None else None,
+            unit=str(unit) if unit else None,
+        )
+        return {
+            "deleted": deleted,
+            "custom_units": coord.shopping_list.get_known_custom_units(),
+        }
+
     hass.services.async_register(
         DOMAIN,
         SERVICE_IMPORT_CART_TO_LIST,
@@ -883,9 +1059,10 @@ def _async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema(
             {
                 vol.Optional("config_entry_id"): cv.string,
-                vol.Required("query"): cv.string,
+                vol.Optional("query", default=""): cv.string,
                 vol.Optional("category"): cv.string,
                 vol.Optional("name_contains"): cv.string,
+                vol.Optional("negative_keywords"): _coerce_string_list,
                 vol.Optional("sort_by", default=SORT_RELEVANCE): _coerce_sort_by,
                 vol.Optional("max_price_eur"): vol.Coerce(float),
                 vol.Optional("max_price_per_unit_eur"): vol.Coerce(float),
@@ -894,7 +1071,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 vol.Optional("only_available", default=True): cv.boolean,
                 vol.Optional("only_crates", default=False): cv.boolean,
                 vol.Optional("limit", default=10): vol.All(
-                    vol.Coerce(int), vol.Range(min=1, max=50)
+                    vol.Coerce(int), vol.Range(min=1, max=200)
                 ),
             }
         ),
@@ -908,6 +1085,60 @@ def _async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema(
             {
                 vol.Optional("config_entry_id"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_CATALOG,
+        handle_get_catalog,
+        schema=vol.Schema(
+            {
+                vol.Optional("config_entry_id"): cv.string,
+                vol.Optional("categories"): _coerce_string_list,
+                vol.Optional("exclude_subcategories"): _coerce_string_list,
+                vol.Optional("subcategory_ids"): _coerce_string_list,
+                vol.Optional("only_available", default=False): cv.boolean,
+                vol.Optional("compact", default=True): cv.boolean,
+                vol.Optional("force_refresh", default=False): cv.boolean,
+                vol.Optional(
+                    "max_age_hours", default=CATALOG_CACHE_DEFAULT_MAX_AGE_HOURS
+                ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=720.0)),
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_PRODUCTS,
+        handle_get_products,
+        schema=vol.Schema(
+            {
+                vol.Optional("config_entry_id"): cv.string,
+                vol.Required("article_ids"): _coerce_int_list,
+                vol.Optional("compact", default=False): cv.boolean,
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_RESOLVE_ITEMS,
+        handle_resolve_items,
+        schema=vol.Schema(
+            {
+                vol.Optional("config_entry_id"): cv.string,
+                vol.Required("items"): _coerce_item_entries,
+                vol.Optional("default_sort_by"): _coerce_sort_by,
+                vol.Optional("include_alternatives", default=False): cv.boolean,
+                vol.Optional("alternatives_limit", default=5): vol.All(
+                    vol.Coerce(int), vol.Range(min=1, max=20)
+                ),
+                vol.Optional("only_available", default=True): cv.boolean,
             }
         ),
         supports_response=SupportsResponse.ONLY,
@@ -970,7 +1201,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             {
                 vol.Optional("config_entry_id"): cv.string,
                 vol.Required("name"): cv.string,
-                vol.Required("items"): _coerce_item_lines,
+                vol.Required("items"): _coerce_item_entries,
                 vol.Optional("replace", default=True): cv.boolean,
                 vol.Optional("sort_by"): _coerce_sort_by,
             }
@@ -1147,6 +1378,50 @@ def _async_register_services(hass: HomeAssistant) -> None:
             {
                 vol.Optional("config_entry_id"): cv.string,
                 vol.Required("code"): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_SKU_CUSTOM_AMOUNT,
+        handle_set_sku_custom_amount,
+        schema=vol.Schema(
+            {
+                vol.Optional("config_entry_id"): cv.string,
+                vol.Required("article_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                vol.Required("amount"): vol.All(vol.Coerce(float), vol.Range(min=0.0001)),
+                vol.Required("unit"): cv.string,
+                vol.Optional("product_name", default=""): cv.string,
+            }
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_SKU_CUSTOM_AMOUNTS,
+        handle_get_sku_custom_amounts,
+        schema=vol.Schema(
+            {
+                vol.Optional("config_entry_id"): cv.string,
+                vol.Optional("article_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+            }
+        ),
+        supports_response=SupportsResponse.ONLY,
+    )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_DELETE_SKU_CUSTOM_AMOUNT,
+        handle_delete_sku_custom_amount,
+        schema=vol.Schema(
+            {
+                vol.Optional("config_entry_id"): cv.string,
+                vol.Optional("id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                vol.Optional("article_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+                vol.Optional("unit"): cv.string,
             }
         ),
         supports_response=SupportsResponse.OPTIONAL,

@@ -38,6 +38,8 @@ from .const import (
     SORT_PRICE_PER_UNIT,
     SORT_RELEVANCE,
     UNIT_TYPE_CRATE,
+    UNIT_TYPE_CUSTOM_PREFIX,
+    UNIT_TYPE_PACK,
     UNIT_TYPE_UNIT,
     UNIT_TYPE_VOLUME_ML,
     UNIT_TYPE_WEIGHT_G,
@@ -681,6 +683,195 @@ def compute_optimal_pack_plan(
     return best_packs, round(best_unit_price, 4), best_total, tier_hit
 
 
+def normalize_sku_custom_unit(raw_unit: str) -> tuple[str, str, float]:
+    """Normalize a custom SKU unit string into `(unit_normalized, display_unit, base_multiplier)`."""
+    clean = str(raw_unit or "").strip()
+    if not clean:
+        raise ValueError("Custom unit cannot be empty")
+    lower = clean.lower()
+    if lower in ("g", "gr", "gramm"):
+        return UNIT_TYPE_WEIGHT_G, "g", 1.0
+    if lower in ("kg", "kilo", "kilogramm"):
+        return UNIT_TYPE_WEIGHT_G, "kg", 1000.0
+    if lower in ("ml", "milliliter"):
+        return UNIT_TYPE_VOLUME_ML, "ml", 1.0
+    if lower in ("l", "ltr", "liter"):
+        return UNIT_TYPE_VOLUME_ML, "L", 1000.0
+    if lower in ("kiste", "kisten", "kasten", "kästen", "kaesten", "crate", "crates"):
+        return UNIT_TYPE_CRATE, "Kiste", 1.0
+    if lower in ("stück", "stueck", "stck", "stk", "st", "x", "×", "*", "unit", "pcs"):
+        return UNIT_TYPE_UNIT, "Stück", 1.0
+    if lower.startswith(UNIT_TYPE_CUSTOM_PREFIX):
+        inner = clean[len(UNIT_TYPE_CUSTOM_PREFIX):].strip()
+        if not inner:
+            raise ValueError("Custom unit cannot be empty")
+        return f"{UNIT_TYPE_CUSTOM_PREFIX}{inner.lower()}", inner, 1.0
+    return f"{UNIT_TYPE_CUSTOM_PREFIX}{lower}", clean, 1.0
+
+
+def _strip_custom_unit_prefix(unit: str) -> str:
+    clean = str(unit or "").strip().lower()
+    if clean.startswith(UNIT_TYPE_CUSTOM_PREFIX):
+        clean = clean[len(UNIT_TYPE_CUSTOM_PREFIX):].strip()
+    return clean
+
+
+def _normalize_german_unit_token(token: str) -> str:
+    return (
+        token.replace("ä", "ae")
+        .replace("ö", "oe")
+        .replace("ü", "ue")
+        .replace("ß", "ss")
+    )
+
+
+def custom_units_match(unit_a: str, unit_b: str) -> bool:
+    """Return True if two custom unit names match (case-insensitive, German singular/plural resilient)."""
+    a = _strip_custom_unit_prefix(unit_a)
+    b = _strip_custom_unit_prefix(unit_b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    na = _normalize_german_unit_token(a)
+    nb = _normalize_german_unit_token(b)
+    if na == nb:
+        return True
+    for shorter, longer in ((na, nb), (nb, na)):
+        if longer in (
+            f"{shorter}n",
+            f"{shorter}en",
+            f"{shorter}e",
+            f"{shorter}er",
+            f"{shorter}s",
+        ):
+            return True
+    for suffix in ("en", "er", "n", "e", "s"):
+        sa = na[:-len(suffix)] if na.endswith(suffix) and len(na) - len(suffix) >= 3 else na
+        sb = nb[:-len(suffix)] if nb.endswith(suffix) and len(nb) - len(suffix) >= 3 else nb
+        if sa == sb:
+            return True
+    return False
+
+
+def apply_sku_custom_amounts(
+    product: dict[str, Any],
+    custom_entries: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Enrich a normalized product card with user-defined per-SKU custom units and amounts."""
+    if not custom_entries:
+        return product
+
+    enriched = dict(product)
+    entries = [dict(e) for e in custom_entries]
+    enriched["custom_amounts"] = entries
+    price_eur = float(enriched.get("price_eur") or 0.0)
+
+    has_explicit_unit = False
+    custom_count_entries: list[dict[str, Any]] = []
+
+    for entry in entries:
+        unorm = str(entry.get("unit_normalized") or "")
+        raw_unit = str(entry.get("unit") or "")
+        try:
+            amt = float(entry.get("amount") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if amt <= 0:
+            continue
+
+        if unorm == UNIT_TYPE_WEIGHT_G:
+            _, _, mult = normalize_sku_custom_unit(raw_unit or "g")
+            weight_g = round(amt * mult, 2)
+            enriched["package_weight_g"] = weight_g
+            if price_eur > 0 and weight_g > 0:
+                enriched["price_per_kg_eur"] = round(price_eur / (weight_g / 1000.0), 4)
+        elif unorm == UNIT_TYPE_VOLUME_ML:
+            _, _, mult = normalize_sku_custom_unit(raw_unit or "ml")
+            vol_ml = round(amt * mult, 2)
+            enriched["package_volume_ml"] = vol_ml
+            if price_eur > 0 and vol_ml > 0:
+                enriched["price_per_liter_eur"] = round(price_eur / (vol_ml / 1000.0), 4)
+        elif unorm == UNIT_TYPE_UNIT:
+            has_explicit_unit = True
+            enriched["custom_unit_amount"] = amt
+            enriched["custom_unit_label"] = raw_unit or "Stück"
+            enriched["piece_count"] = amt
+            if price_eur > 0:
+                enriched["price_per_unit_eur"] = round(price_eur / amt, 4)
+        elif unorm.startswith(UNIT_TYPE_CUSTOM_PREFIX):
+            custom_count_entries.append(entry)
+
+    if not has_explicit_unit and len(custom_count_entries) == 1:
+        only = custom_count_entries[0]
+        amt = float(only["amount"])
+        enriched["custom_unit_amount"] = amt
+        enriched["custom_unit_label"] = str(only.get("unit") or "")
+        if price_eur > 0:
+            enriched["price_per_unit_eur"] = round(price_eur / amt, 4)
+
+    return enriched
+
+
+def resolve_product_pack_amount(
+    product: dict[str, Any],
+    unit_type: str,
+) -> tuple[float | None, str | None]:
+    """Return `(amount_per_pack, display_unit_label)` for `product` given `unit_type`."""
+    if unit_type == UNIT_TYPE_WEIGHT_G:
+        pkg_w = product.get("package_weight_g")
+        if pkg_w and float(pkg_w) > 0:
+            return float(pkg_w), "g"
+        return None, None
+
+    if unit_type == UNIT_TYPE_VOLUME_ML:
+        pkg_v = product.get("package_volume_ml")
+        if pkg_v and float(pkg_v) > 0:
+            return float(pkg_v), "ml"
+        return None, None
+
+    if unit_type == UNIT_TYPE_CRATE:
+        return 1.0, "Kiste"
+
+    if unit_type == UNIT_TYPE_PACK:
+        return 1.0, "Packung"
+
+    custom_entries = product.get("custom_amounts") or []
+
+    if unit_type.startswith(UNIT_TYPE_CUSTOM_PREFIX):
+        # Exact normalized match first
+        for entry in custom_entries:
+            unorm = str(entry.get("unit_normalized") or "")
+            amt = float(entry.get("amount") or 0.0)
+            if unorm == unit_type and amt > 0:
+                return amt, str(entry.get("unit") or unit_type[len(UNIT_TYPE_CUSTOM_PREFIX):])
+        # Fuzzy singular/plural match
+        for entry in custom_entries:
+            unorm = str(entry.get("unit_normalized") or "")
+            amt = float(entry.get("amount") or 0.0)
+            if unorm.startswith(UNIT_TYPE_CUSTOM_PREFIX) and amt > 0 and custom_units_match(unit_type, unorm):
+                return amt, str(entry.get("unit") or unit_type[len(UNIT_TYPE_CUSTOM_PREFIX):])
+        return None, None
+
+    # Default UNIT_TYPE_UNIT ("unit")
+    for entry in custom_entries:
+        if entry.get("unit_normalized") == UNIT_TYPE_UNIT:
+            amt = float(entry.get("amount") or 0.0)
+            if amt > 0:
+                return amt, str(entry.get("unit") or "Stück")
+
+    custom_only = [
+        e
+        for e in custom_entries
+        if str(e.get("unit_normalized") or "").startswith(UNIT_TYPE_CUSTOM_PREFIX)
+        and float(e.get("amount") or 0.0) > 0
+    ]
+    if len(custom_only) == 1:
+        return float(custom_only[0]["amount"]), str(custom_only[0].get("unit") or "Stück")
+
+    return 1.0, "x"
+
+
 def extract_variant_summary(
     product: dict[str, Any], variant: dict[str, Any]
 ) -> dict[str, Any]:
@@ -873,6 +1064,192 @@ def extract_all_product_variants(product: dict[str, Any]) -> list[dict[str, Any]
     return [s for s in out if s.get("article_id") is not None]
 
 
+def compact_product_summary(prod: dict[str, Any]) -> dict[str, Any]:
+    """Return a lean, JSON-serializable product summary suitable for catalog sync & caching."""
+    aid = prod.get("article_id")
+    out: dict[str, Any] = {
+        "article_id": int(aid) if aid is not None else None,
+        "name": str(prod.get("name") or "").strip(),
+        "brand": prod.get("brand"),
+        "categories": [str(c) for c in (prod.get("categories") or []) if c],
+        "category_slugs": [str(s) for s in (prod.get("category_slugs") or []) if s],
+        "description": prod.get("description"),
+        "is_available": bool(prod.get("is_available", True)),
+        "price_eur": (
+            float(prod["price_eur"]) if prod.get("price_eur") is not None else None
+        ),
+        "regular_price_eur": (
+            float(prod["regular_price_eur"])
+            if prod.get("regular_price_eur") is not None
+            else None
+        ),
+        "price_tiers": list(prod.get("price_tiers") or []),
+        "package_weight_g": (
+            float(prod["package_weight_g"])
+            if prod.get("package_weight_g") is not None
+            else None
+        ),
+        "package_volume_ml": (
+            float(prod["package_volume_ml"])
+            if prod.get("package_volume_ml") is not None
+            else None
+        ),
+        "piece_count": int(prod.get("piece_count") or 1),
+        "items_in_frame": int(prod.get("items_in_frame") or 1),
+        "is_crate": bool(prod.get("is_crate", False)),
+        "price_per_kg_eur": prod.get("price_per_kg_eur"),
+        "price_per_liter_eur": prod.get("price_per_liter_eur"),
+        "price_per_unit_eur": prod.get("price_per_unit_eur"),
+        "image_url": prod.get("image_url"),
+        "product_url": prod.get("product_url"),
+        "slug": prod.get("slug"),
+    }
+    if prod.get("custom_amounts"):
+        out["custom_amounts"] = list(prod["custom_amounts"])
+    return out
+
+
+def extract_catalog_subcategories(
+    tree: list[dict[str, Any]],
+    *,
+    categories: list[str] | None = None,
+    exclude_subcategories: list[str] | None = None,
+    subcategory_ids: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Extract deduplicated leaf subcategory targets from a warehouse category tree.
+
+    Supports filtering by:
+      - `categories`: top-level names/slugs or hierarchical paths (`"Kochen & Vorrat::Reis & Getreide"`)
+      - `exclude_subcategories`: leaf or branch names, slugs, or hierarchical paths to skip
+      - `subcategory_ids`: explicit `external_id` values
+    """
+
+    def _parse_filters(raw_filters: list[str] | None) -> list[list[str]]:
+        parsed: list[list[str]] = []
+        for raw in raw_filters or []:
+            segs = [
+                _normalize_category_token(seg)
+                for seg in _CATEGORY_SPLIT_REGEX.split(str(raw))
+                if _normalize_category_token(seg)
+            ]
+            if segs:
+                parsed.append(segs)
+        return parsed
+
+    def _node_matches_seg(node: dict[str, Any], seg: str) -> bool:
+        n_name = _normalize_category_token(str(node.get("name") or ""))
+        n_slug = _normalize_category_token(str(node.get("slug") or ""))
+        return _category_segment_matches(seg, n_name) or _category_segment_matches(
+            seg, n_slug
+        )
+
+    def _path_matches(path: list[dict[str, Any]], segs: list[str]) -> bool:
+        if len(path) < len(segs):
+            return False
+        if not _node_matches_seg(path[-1], segs[-1]):
+            return False
+        s_idx = len(segs) - 2
+        p_idx = len(path) - 2
+        while s_idx >= 0 and p_idx >= 0:
+            if _node_matches_seg(path[p_idx], segs[s_idx]):
+                s_idx -= 1
+            p_idx -= 1
+        return s_idx < 0
+
+    include_filters = _parse_filters(categories)
+    exclude_filters = _parse_filters(exclude_subcategories)
+    explicit_ids: list[str] = list(
+        dict.fromkeys(str(s).strip() for s in (subcategory_ids or []) if str(s).strip())
+    )
+    explicit_id_set = set(explicit_ids)
+    include_all = not include_filters and not explicit_id_set
+
+    targets: list[dict[str, str]] = []
+    seen_sub_ids: set[str] = set()
+    meta_by_ext_id: dict[str, dict[str, str]] = {}
+
+    def _walk(
+        node: dict[str, Any],
+        top_name: str,
+        path: list[dict[str, Any]],
+        inherited_ext_id: str,
+        included_by_ancestor: bool,
+    ) -> None:
+        name = str(node.get("name") or "").strip()
+        if not name:
+            return
+        cur_path = [*path, node]
+        own_ext_id = str(node.get("external_id") or "").strip()
+        eff_ext_id = own_ext_id or inherited_ext_id
+        trail_names = [str(n.get("name") or "").strip() for n in cur_path if n.get("name")]
+        cat_path = "::".join(trail_names)
+
+        if own_ext_id and own_ext_id not in meta_by_ext_id:
+            meta_by_ext_id[own_ext_id] = {
+                "subcategory_id": own_ext_id,
+                "top_category": top_name,
+                "name": name,
+                "category_path": cat_path,
+            }
+
+        if exclude_filters and any(_path_matches(cur_path, segs) for segs in exclude_filters):
+            return
+
+        included_now = included_by_ancestor or (
+            bool(include_filters)
+            and any(_path_matches(cur_path, segs) for segs in include_filters)
+        )
+
+        subs = [c for c in (node.get("subcategories") or []) if isinstance(c, dict)]
+        if not subs:
+            if not eff_ext_id:
+                return
+            matched = (
+                include_all
+                or included_now
+                or (bool(explicit_id_set) and eff_ext_id in explicit_id_set)
+            )
+            if matched and eff_ext_id not in seen_sub_ids:
+                seen_sub_ids.add(eff_ext_id)
+                targets.append(
+                    {
+                        "subcategory_id": eff_ext_id,
+                        "top_category": top_name,
+                        "name": name,
+                        "category_path": cat_path,
+                    }
+                )
+            return
+
+        for child in subs:
+            _walk(child, top_name, cur_path, eff_ext_id, included_now)
+
+    for top in tree or []:
+        if not isinstance(top, dict):
+            continue
+        t_name = str(top.get("name") or "").strip()
+        if not t_name:
+            continue
+        _walk(top, t_name, [], "", False)
+
+    for sid in explicit_ids:
+        if sid not in seen_sub_ids:
+            seen_sub_ids.add(sid)
+            targets.append(
+                meta_by_ext_id.get(
+                    sid,
+                    {
+                        "subcategory_id": sid,
+                        "top_category": "",
+                        "name": sid,
+                        "category_path": sid,
+                    },
+                )
+            )
+
+    return targets
+
+
 def normalize_search_queries(query: str) -> list[str]:
     """Generate primary, filler-stripped, and regional/brand synonym queries."""
     cleaned = query.strip()
@@ -1051,6 +1428,44 @@ class FlaschenpostApiClient:
         self._on_login_blocked = on_login_blocked
         self.default_payment_method: str | None = default_payment_method
         self.stored_payment_id: str | None = stored_payment_id
+        self._sku_custom_amounts: dict[int, list[dict[str, Any]]] = {}
+
+    def set_sku_custom_amounts(
+        self, mapping: Mapping[int, list[dict[str, Any]]] | None
+    ) -> None:
+        """Update the cached per-SKU custom unit/amount overrides used during catalog resolution."""
+        if not mapping:
+            self._sku_custom_amounts = {}
+            return
+        self._sku_custom_amounts = {
+            int(aid): [dict(e) for e in entries]
+            for aid, entries in mapping.items()
+            if entries
+        }
+
+    def get_sku_custom_amounts(
+        self, article_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Return cached custom unit/amount overrides for one or all SKUs."""
+        if article_id is not None:
+            return [dict(e) for e in self._sku_custom_amounts.get(int(article_id), [])]
+        out: list[dict[str, Any]] = []
+        for entries in self._sku_custom_amounts.values():
+            out.extend(dict(e) for e in entries)
+        return out
+
+    def _apply_sku_custom_amounts(self, product: dict[str, Any]) -> dict[str, Any]:
+        """Apply cached custom unit/amount overrides for a product's SKU, if any."""
+        aid = product.get("article_id")
+        if aid is None:
+            return product
+        try:
+            entries = self._sku_custom_amounts.get(int(aid))
+        except (TypeError, ValueError):
+            return product
+        if not entries:
+            return product
+        return apply_sku_custom_amounts(product, entries)
 
     @property
     def web_user_guid(self) -> str | None:
@@ -1982,16 +2397,26 @@ class FlaschenpostApiClient:
     # Categories, Product Search & Lazy Cart Resolution
     # -------------------------------------------------------------------------
 
-    async def async_get_categories(
+    async def async_ensure_warehouse_id(
         self, warehouse_id: int | None = None
-    ) -> list[dict[str, Any]]:
-        """Fetch and cache the warehouse category & subcategory tree (`GET /php-product-api/v1/category/warehouse/{wh}`)."""
+    ) -> int:
+        """Resolve the active warehouse ID, loading the cart once if unknown."""
         wh_id = warehouse_id or self._warehouse_id
         if not wh_id:
             await self.async_get_cart()
             wh_id = self._warehouse_id or 1
+        return int(wh_id)
 
-        if wh_id in self._categories_cache:
+    async def async_get_categories(
+        self,
+        warehouse_id: int | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Fetch and cache the warehouse category & subcategory tree (`GET /php-product-api/v1/category/warehouse/{wh}`)."""
+        wh_id = await self.async_ensure_warehouse_id(warehouse_id)
+
+        if not force_refresh and wh_id in self._categories_cache:
             return self._categories_cache[wh_id]
 
         raw = await self._request(
@@ -2035,6 +2460,40 @@ class FlaschenpostApiClient:
 
         self._categories_cache[wh_id] = normalized
         return normalized
+
+    async def async_fetch_subcategory_products(
+        self,
+        subcategory_id: str,
+        warehouse_id: int | None = None,
+        *,
+        apply_custom_amounts: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Fetch all product variants stocked in a single warehouse subcategory (`subcategory_id`)."""
+        wh_id = await self.async_ensure_warehouse_id(warehouse_id)
+        sub_prods = await self._request(
+            "GET",
+            f"/php-product-api/v1/products/prv/warehouse/{wh_id}",
+            params={"subcategory_id": str(subcategory_id)},
+            authenticated=False,
+        )
+        if not isinstance(sub_prods, list):
+            return []
+        seen_ids: set[int] = set()
+        out: list[dict[str, Any]] = []
+        for prod in sub_prods:
+            if not isinstance(prod, dict):
+                continue
+            for summary in extract_all_product_variants(prod):
+                aid = summary.get("article_id")
+                if aid is None or int(aid) in seen_ids:
+                    continue
+                seen_ids.add(int(aid))
+                out.append(
+                    self._apply_sku_custom_amounts(summary)
+                    if apply_custom_amounts
+                    else summary
+                )
+        return out
 
     async def _resolve_matching_subcategory_ids(
         self, category_filter: str, warehouse_id: int
@@ -2175,6 +2634,10 @@ class FlaschenpostApiClient:
                         seen_ids.add(aid)
                         candidates.append(summary)
 
+        # Apply user-configured custom SKU units & amounts before filtering/sorting
+        if self._sku_custom_amounts:
+            candidates = [self._apply_sku_custom_amounts(c) for c in candidates]
+
         # Negative keywords filter (e.g. "!zucker", "!bio")
         if effective_neg:
             candidates = [
@@ -2293,6 +2756,7 @@ class FlaschenpostApiClient:
         sort_by: str | None = None,
         name_contains: str | None = None,
         negative_keywords: list[str] | None = None,
+        only_available: bool = True,
     ) -> dict[str, Any] | None:
         """Lazily resolve a shopping list requirement against live warehouse stock, category, and prices, supporting Mengenrabatte."""
         clean_query, extracted_neg = extract_negative_keywords(query)
@@ -2305,22 +2769,18 @@ class FlaschenpostApiClient:
         if article_id is not None:
             cards = await self.async_get_products_by_article_ids([article_id])
             chosen = cards[0] if cards else {"article_id": article_id, "name": query}
-            pkg_w = chosen.get("package_weight_g")
-            pkg_v = chosen.get("package_volume_ml")
-            if unit_type == UNIT_TYPE_WEIGHT_G and pkg_w and pkg_w > 0:
-                min_p = max(1, math.ceil(target_amount_base / pkg_w - 1e-9))
-            elif unit_type == UNIT_TYPE_VOLUME_ML and pkg_v and pkg_v > 0:
-                min_p = max(1, math.ceil(target_amount_base / pkg_v - 1e-9))
+            chosen = self._apply_sku_custom_amounts(chosen)
+            per_pack, deliv_unit = resolve_product_pack_amount(chosen, unit_type)
+            if per_pack and per_pack > 0:
+                min_p = max(1, math.ceil(target_amount_base / per_pack - 1e-9))
             else:
                 min_p = max(1, math.ceil(target_amount_base - 1e-9))
 
             qty, eff_price, line_total, tier_applied = compute_optimal_pack_plan(
                 chosen, min_p
             )
-            if unit_type == UNIT_TYPE_WEIGHT_G and pkg_w and pkg_w > 0:
-                delivered = round(qty * pkg_w, 1)
-            elif unit_type == UNIT_TYPE_VOLUME_ML and pkg_v and pkg_v > 0:
-                delivered = round(qty * pkg_v, 1)
+            if per_pack and per_pack > 0:
+                delivered = round(qty * per_pack, 2) if unit_type not in (UNIT_TYPE_WEIGHT_G, UNIT_TYPE_VOLUME_ML) else round(qty * per_pack, 1)
             else:
                 delivered = float(qty)
 
@@ -2332,6 +2792,7 @@ class FlaschenpostApiClient:
                 "unit_type": unit_type,
                 "requested_amount_base": target_amount_base,
                 "delivered_amount_base": delivered,
+                "delivered_unit": deliv_unit,
                 "line_total_eur": line_total,
                 "unit_price_eur": eff_price,
                 "tier_applied": tier_applied,
@@ -2351,9 +2812,11 @@ class FlaschenpostApiClient:
                 category=category,
                 name_contains=name_contains,
                 sort_by=search_sort,
-                only_available=True,
+                only_available=only_available,
                 negative_keywords=effective_neg,
             )
+            if self._sku_custom_amounts:
+                pool = [self._apply_sku_custom_amounts(c) for c in pool]
             weighted = [
                 c
                 for c in pool
@@ -2436,9 +2899,11 @@ class FlaschenpostApiClient:
                 category=category,
                 name_contains=name_contains,
                 sort_by=search_sort,
-                only_available=True,
+                only_available=only_available,
                 negative_keywords=effective_neg,
             )
+            if self._sku_custom_amounts:
+                pool = [self._apply_sku_custom_amounts(c) for c in pool]
             volumetric = [
                 c
                 for c in pool
@@ -2522,7 +2987,7 @@ class FlaschenpostApiClient:
                 category=category,
                 name_contains=name_contains,
                 sort_by=search_sort,
-                only_available=True,
+                only_available=only_available,
                 only_crates=True,
                 negative_keywords=effective_neg,
             )
@@ -2565,6 +3030,135 @@ class FlaschenpostApiClient:
                 "product": winner,
             }
 
+        if unit_type == UNIT_TYPE_PACK:
+            effective_sort = sort_by or SORT_PRICE
+            pool = await self.async_search_products(
+                clean_query or query,
+                limit=25,
+                category=category,
+                name_contains=name_contains,
+                sort_by=effective_sort,
+                only_available=only_available,
+                negative_keywords=effective_neg,
+            )
+            if not pool:
+                return None
+            if self._sku_custom_amounts:
+                pool = [self._apply_sku_custom_amounts(c) for c in pool]
+            min_pk = max(1, math.ceil(target_amount_base - 1e-9))
+
+            def _plan_pk(cand: dict[str, Any]) -> tuple[int, float, float, bool]:
+                return compute_optimal_pack_plan(cand, min_pk)
+
+            if effective_sort == SORT_PRICE:
+                pool.sort(
+                    key=lambda c: (
+                        _plan_pk(c)[2],
+                        _plan_pk(c)[1],
+                        int(c.get("article_id") or 0),
+                    )
+                )
+            elif effective_sort == SORT_PRICE_PER_UNIT:
+                pool.sort(
+                    key=lambda c: (
+                        _plan_pk(c)[1],
+                        _plan_pk(c)[2],
+                    )
+                )
+            winner = pool[0]
+            qty, eff_price, line_total, tier_applied = _plan_pk(winner)
+            return {
+                "article_id": int(winner["article_id"]),
+                "slug": winner.get("slug"),
+                "product_url": winner.get("product_url"),
+                "quantity": qty,
+                "unit_type": unit_type,
+                "requested_amount_base": target_amount_base,
+                "delivered_amount_base": float(qty),
+                "delivered_unit": "Packung",
+                "line_total_eur": line_total,
+                "unit_price_eur": eff_price,
+                "tier_applied": tier_applied,
+                "product": winner,
+            }
+
+        if unit_type.startswith(UNIT_TYPE_CUSTOM_PREFIX):
+            effective_sort = sort_by or SORT_PRICE
+            pool = await self.async_search_products(
+                clean_query or query,
+                limit=50,
+                category=category,
+                name_contains=name_contains,
+                sort_by=SORT_PRICE if effective_sort == SORT_PRICE else effective_sort,
+                only_available=only_available,
+                negative_keywords=effective_neg,
+            )
+            if self._sku_custom_amounts:
+                pool = [self._apply_sku_custom_amounts(c) for c in pool]
+            matched_custom = [
+                c for c in pool if (resolve_product_pack_amount(c, unit_type)[0] or 0.0) > 0
+            ]
+            if not matched_custom:
+                return None
+
+            def _per_pack_custom(cand: dict[str, Any]) -> float:
+                amt, _ = resolve_product_pack_amount(cand, unit_type)
+                return float(amt or 1.0)
+
+            def _plan_custom(cand: dict[str, Any]) -> tuple[int, float, float, bool]:
+                per_pack = _per_pack_custom(cand)
+                min_p = max(1, math.ceil(target_amount_base / per_pack - 1e-9))
+                return compute_optimal_pack_plan(cand, min_p)
+
+            def _actual_custom(cand: dict[str, Any]) -> float:
+                return _plan_custom(cand)[0] * _per_pack_custom(cand)
+
+            max_reasonable_c = max(
+                target_amount_base * 2.0, target_amount_base + 10.0
+            )
+            reasonable_c = [
+                c for c in matched_custom if _actual_custom(c) <= max_reasonable_c
+            ]
+            if reasonable_c:
+                matched_custom = reasonable_c
+
+            if effective_sort == SORT_PRICE:
+                matched_custom.sort(
+                    key=lambda c: (
+                        _plan_custom(c)[2],
+                        round(_plan_custom(c)[1] / _per_pack_custom(c), 4),
+                        abs(_actual_custom(c) - target_amount_base),
+                        int(c.get("article_id") or 0),
+                    )
+                )
+            elif effective_sort == SORT_PRICE_PER_UNIT:
+                matched_custom.sort(
+                    key=lambda c: (
+                        round(_plan_custom(c)[1] / _per_pack_custom(c), 4),
+                        _plan_custom(c)[2],
+                        abs(_actual_custom(c) - target_amount_base),
+                    )
+                )
+
+            winner = matched_custom[0]
+            per_pack, deliv_unit = resolve_product_pack_amount(winner, unit_type)
+            qty, eff_price, line_total, tier_applied = _plan_custom(winner)
+            delivered = round(qty * float(per_pack or 1.0), 2)
+            return {
+                "article_id": int(winner["article_id"]),
+                "slug": winner.get("slug"),
+                "product_url": winner.get("product_url"),
+                "quantity": qty,
+                "unit_type": unit_type,
+                "requested_amount_base": target_amount_base,
+                "delivered_amount_base": delivered,
+                "delivered_unit": deliv_unit,
+                "line_total_eur": line_total,
+                "unit_price_eur": eff_price,
+                "tier_applied": tier_applied,
+                "product": winner,
+            }
+
         effective_sort = sort_by or SORT_PRICE
         pool = await self.async_search_products(
             clean_query or query,
@@ -2572,33 +3166,43 @@ class FlaschenpostApiClient:
             category=category,
             name_contains=name_contains,
             sort_by=effective_sort,
-            only_available=True,
+            only_available=only_available,
             negative_keywords=effective_neg,
         )
         if not pool:
             return None
-        min_u = max(1, math.ceil(target_amount_base - 1e-9))
+        if self._sku_custom_amounts:
+            pool = [self._apply_sku_custom_amounts(c) for c in pool]
+
+        def _per_pack_u(cand: dict[str, Any]) -> float:
+            amt, _ = resolve_product_pack_amount(cand, UNIT_TYPE_UNIT)
+            return float(amt or 1.0)
 
         def _plan_u(cand: dict[str, Any]) -> tuple[int, float, float, bool]:
-            return compute_optimal_pack_plan(cand, min_u)
+            per_pack = _per_pack_u(cand)
+            min_p = max(1, math.ceil(target_amount_base / per_pack - 1e-9))
+            return compute_optimal_pack_plan(cand, min_p)
 
         if effective_sort == SORT_PRICE:
             pool.sort(
                 key=lambda c: (
                     _plan_u(c)[2],  # line_total_eur
-                    _plan_u(c)[1],  # unit_price_eur
+                    round(_plan_u(c)[1] / _per_pack_u(c), 4),  # eff unit_price_eur
+                    abs(_plan_u(c)[0] * _per_pack_u(c) - target_amount_base),
                     int(c.get("article_id") or 0),
                 )
             )
         elif effective_sort == SORT_PRICE_PER_UNIT:
             pool.sort(
                 key=lambda c: (
-                    _plan_u(c)[1],  # unit_price_eur
+                    round(_plan_u(c)[1] / _per_pack_u(c), 4),  # eff unit_price_eur
                     _plan_u(c)[2],  # line_total_eur
                 )
             )
         winner = pool[0]
+        per_pack, deliv_unit = resolve_product_pack_amount(winner, UNIT_TYPE_UNIT)
         qty, eff_price, line_total, tier_applied = _plan_u(winner)
+        delivered_u = round(qty * float(per_pack or 1.0), 2) if (per_pack and per_pack != 1.0) else float(qty)
         return {
             "article_id": int(winner["article_id"]),
             "slug": winner.get("slug"),
@@ -2606,7 +3210,8 @@ class FlaschenpostApiClient:
             "quantity": qty,
             "unit_type": unit_type,
             "requested_amount_base": target_amount_base,
-            "delivered_amount_base": float(qty),
+            "delivered_amount_base": delivered_u,
+            "delivered_unit": deliv_unit,
             "line_total_eur": line_total,
             "unit_price_eur": eff_price,
             "tier_applied": tier_applied,
@@ -2616,24 +3221,58 @@ class FlaschenpostApiClient:
     async def async_get_products_by_article_ids(
         self, article_ids: list[int], warehouse_id: int | None = None
     ) -> list[dict[str, Any]]:
-        """Hydrate product cards by numeric `articleId`s."""
-        if not article_ids:
+        """Hydrate product cards by numeric `articleId`s (deduplicated & chunked by 50)."""
+        unique_ids = list(dict.fromkeys(int(a) for a in article_ids))
+        if not unique_ids:
             return []
-        wh_id = warehouse_id or self._warehouse_id
-        if not wh_id:
-            await self.async_get_cart()
-            wh_id = self._warehouse_id or 1
+        wh_id = await self.async_ensure_warehouse_id(warehouse_id)
 
-        joined = ",".join(str(int(a)) for a in article_ids[:50])
-        products = await self._request(
-            "GET",
-            f"/php-product-api/v1/products/prv/warehouse/{wh_id}",
-            params={"article_ids": joined},
-            authenticated=False,
-        )
-        if not isinstance(products, list):
-            return []
-        return [extract_product_summary(p) for p in products]
+        requested_set = set(unique_ids)
+        by_aid: dict[int, dict[str, Any]] = {}
+        ordered_fallback: list[dict[str, Any]] = []
+
+        for offset in range(0, len(unique_ids), 50):
+            chunk = unique_ids[offset : offset + 50]
+            joined = ",".join(str(a) for a in chunk)
+            raw_products = await self._request(
+                "GET",
+                f"/php-product-api/v1/products/prv/warehouse/{wh_id}",
+                params={"article_ids": joined},
+                authenticated=False,
+            )
+            if not isinstance(raw_products, list):
+                continue
+            for prod in raw_products:
+                if not isinstance(prod, dict):
+                    continue
+                variants = extract_all_product_variants(prod)
+                matched_any = False
+                for summary in variants:
+                    aid = summary.get("article_id")
+                    if aid is not None and int(aid) in requested_set:
+                        by_aid[int(aid)] = self._apply_sku_custom_amounts(summary)
+                        matched_any = True
+                if not matched_any:
+                    summary = extract_product_summary(prod)
+                    enriched = self._apply_sku_custom_amounts(summary)
+                    aid = enriched.get("article_id")
+                    if aid is not None:
+                        by_aid.setdefault(int(aid), enriched)
+                    else:
+                        ordered_fallback.append(enriched)
+
+        results: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for aid in unique_ids:
+            if aid in by_aid and aid not in seen:
+                seen.add(aid)
+                results.append(by_aid[aid])
+        for aid, prod in by_aid.items():
+            if aid not in seen:
+                seen.add(aid)
+                results.append(prod)
+        results.extend(ordered_fallback)
+        return results
 
     async def async_get_favorites(self, limit: int = 25) -> list[dict[str, Any]]:
         """Fetch customer's personal favorite products ("Meine Getränke")."""

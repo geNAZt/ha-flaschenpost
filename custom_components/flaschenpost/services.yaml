@@ -8,14 +8,157 @@ get_categories:
         config_entry:
           integration: flaschenpost
 
+get_catalog:
+  name: Get warehouse product catalog
+  description: Return products from your local Flaschenpost warehouse catalog, cached per subcategory in SQLite across restarts with configurable TTL and optional category/subcategory filters.
+  fields:
+    categories:
+      name: Categories filter
+      description: Optional list of top-level category names/slugs or hierarchical paths (e.g. ["Obst & Gemüse", "Kochen & Vorrat::Reis & Getreide"]) to include. Omit to fetch the full catalog.
+      example:
+        - "Obst & Gemüse"
+        - "Kochen & Vorrat"
+      selector:
+        object:
+    exclude_subcategories:
+      name: Exclude subcategories
+      description: Optional list of category/subcategory names, slugs, or hierarchical paths to skip (e.g. ["Bier", "Wein", "Tabak"]).
+      example:
+        - "Bier"
+        - "Spirituosen"
+      selector:
+        object:
+    subcategory_ids:
+      name: Explicit subcategory IDs
+      description: Optional list of specific Flaschenpost subcategory IDs (from get_categories) to fetch or read from cache.
+      selector:
+        object:
+    only_available:
+      name: Only in-stock products
+      description: Return only products currently marked available in the warehouse.
+      default: false
+      selector:
+        boolean:
+    compact:
+      name: Compact product cards
+      description: Return lean product summaries (article_id, name, price, pack size, categories, custom_amounts) instead of full raw details.
+      default: true
+      selector:
+        boolean:
+    force_refresh:
+      name: Force live refresh
+      description: Bypass the SQLite catalog cache and fetch fresh data from Flaschenpost for the matching subcategories.
+      default: false
+      selector:
+        boolean:
+    max_age_hours:
+      name: Maximum cache age (hours)
+      description: Maximum age in hours before a cached subcategory is re-fetched from Flaschenpost (default 24h; set 0 to always refresh).
+      default: 24
+      selector:
+        number:
+          min: 0
+          max: 720
+          step: 0.5
+          mode: box
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+get_products:
+  name: Get live product details by article IDs
+  description: Hydrate a batch of Flaschenpost article IDs (SKUs) live from the warehouse (automatically chunked in batches of 50, variant-aware, with live SKU custom amounts).
+  fields:
+    article_ids:
+      name: Article IDs (SKUs)
+      description: List of numeric Flaschenpost article IDs to look up.
+      required: true
+      example:
+        - 28242
+        - 10412
+      selector:
+        object:
+    compact:
+      name: Compact product cards
+      description: Return lean product summaries instead of full product payloads.
+      default: false
+      selector:
+        boolean:
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+resolve_items:
+  name: Resolve shopping items (dry run)
+  description: Resolve a batch of shopping items (strings or structured dicts) against the live warehouse catalog to compute chosen SKUs, pack counts, Mengenrabatte (price tiers), SKU custom amounts, and estimated cost without modifying the cart.
+  fields:
+    items:
+      name: Items to resolve
+      description: List of item lines (e.g. "500g Reis & Getreide::Milchreis") or structured dicts ({query, category, amount, unit, article_id, sort_by, negative_keywords}).
+      required: true
+      example:
+        - "500g Reis & Getreide::Milchreis"
+        - query: "Naturjoghurt"
+          category: "Joghurt"
+          amount: 1
+          unit: "kg"
+          negative_keywords:
+            - "Erdbeere"
+      selector:
+        object:
+    default_sort_by:
+      name: Default sort order
+      description: Optional fallback sort mode when an item does not specify one.
+      selector:
+        select:
+          options:
+            - label: "Cheapest per kg (€/kg)"
+              value: "price_per_kg"
+            - label: "Cheapest per liter (€/L)"
+              value: "price_per_liter"
+            - label: "Cheapest per unit (€/unit)"
+              value: "price_per_unit"
+            - label: "Cheapest pack price (€)"
+              value: "price"
+            - label: "Relevance"
+              value: "relevance"
+    include_alternatives:
+      name: Include alternative products
+      description: Include up to alternatives_limit runner-up candidates for each resolved item.
+      default: false
+      selector:
+        boolean:
+    alternatives_limit:
+      name: Max alternatives per item
+      description: Maximum number of alternative candidates to include when include_alternatives is enabled.
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 20
+          mode: box
+    only_available:
+      name: Only in-stock products
+      default: true
+      selector:
+        boolean:
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
 search_products:
   name: Search products
-  description: Search products stocked in your local Flaschenpost warehouse by name, category, €/unit, €/kg, €/L, or crate.
+  description: Search products stocked in your local Flaschenpost warehouse by name, category (query optional if category is set), negative keywords, €/unit, €/kg, €/L, or crate.
   fields:
     query:
       name: Search query
-      description: Product name or keyword, optionally prefixed with Category::Product (e.g. "Reis & Getreide::Milchreis" or "Joghurt 1,5% fett").
-      required: true
+      description: Product name or keyword, optionally prefixed with Category::Product (e.g. "Reis & Getreide::Milchreis" or "Joghurt 1,5% fett"). Optional when category is provided.
       example: "Reis & Getreide::Milchreis"
       selector:
         text:
@@ -31,6 +174,14 @@ search_products:
       example: "Naturjoghurt"
       selector:
         text:
+    negative_keywords:
+      name: Negative keywords
+      description: Optional list of case-insensitive substrings that exclude matching products (e.g. ["Erdbeere", "Vanille"]).
+      example:
+        - "Erdbeere"
+        - "Vanille"
+      selector:
+        object:
     sort_by:
       name: Sort by
       description: Sort matching products by relevance, total pack price, €/unit, €/kg, or €/L.
@@ -97,7 +248,7 @@ search_products:
       selector:
         number:
           min: 1
-          max: 50
+          max: 200
           mode: box
     config_entry_id:
       name: Account config entry ID
@@ -200,7 +351,7 @@ add_to_cart:
 
 save_shopping_list:
   name: Save named shopping list
-  description: Create, replace, or append a named shopping list (stored lazily; products and category filters are resolved at add-to-cart time).
+  description: Create, replace, or append a named shopping list (stored lazily; products and category filters are resolved at add-to-cart time). Accepts either text lines or structured item dicts.
   fields:
     name:
       name: Shopping list name
@@ -211,16 +362,19 @@ save_shopping_list:
         text:
     items:
       name: Items
-      description: List of item lines (supports g, kg, ml, L, Kiste, x, and Category::Product filters, e.g. "500g Reis & Getreide::Milchreis", "1kg Naturjoghurt", "1 Kiste Pepsi Zero").
+      description: List of item lines (supports g, kg, ml, L, Kiste, x, and Category::Product filters) or structured item dicts ({query, category, amount, unit, article_id, sort_by, negative_keywords}).
       required: true
-      example: |
-        1kg Naturjoghurt
-        1,5kg Puten Schnitzel
-        500g Heidelbeeren
-        500g Haferflocken
-        1 Kiste Pepsi Zero
-        1 Kiste Schwipp Schwapp Zero
-        500g Reis & Getreide::Milchreis
+      example:
+        - "1kg Naturjoghurt"
+        - "500g Reis & Getreide::Milchreis"
+        - query: "Puten Schnitzel"
+          category: "Geflügel"
+          amount: 1.5
+          unit: "kg"
+        - query: "Pepsi Zero"
+          article_id: 28242
+          amount: 1
+          unit: "Kiste"
       selector:
         object:
     replace:
@@ -532,6 +686,147 @@ set_shopping_list_config:
               value: "complete"
             - label: "Delete item"
               value: "delete"
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+add_coupon:
+  name: Add coupon code
+  description: Save a Flaschenpost coupon / voucher code for automatic or manual application at checkout.
+  fields:
+    code:
+      name: Coupon code
+      required: true
+      example: "SPAR10"
+      selector:
+        text:
+    description:
+      name: Description
+      selector:
+        text:
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+get_coupons:
+  name: Get saved coupons
+  description: Return saved Flaschenpost coupon codes, optionally filtered by status.
+  fields:
+    status:
+      name: Status filter
+      selector:
+        text:
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+delete_coupon:
+  name: Delete coupon code
+  description: Remove a saved Flaschenpost coupon code.
+  fields:
+    code:
+      name: Coupon code
+      required: true
+      selector:
+        text:
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+set_sku_custom_amount:
+  name: Set SKU custom unit & amount
+  description: Store how many custom units (e.g. 8 Stück, 8 Röhren, 20 Scheiben, 500 g) are contained in one package of a specific Flaschenpost SKU so catalog resolution calculates the required pack count accurately.
+  fields:
+    article_id:
+      name: Article ID (SKU)
+      description: Numeric Flaschenpost SKU / article ID.
+      required: true
+      example: 12345
+      selector:
+        number:
+          min: 1
+          mode: box
+    amount:
+      name: Amount per package
+      description: How many units are contained in one package of this SKU (e.g. 8 for 8 Cannelloni per pack).
+      required: true
+      example: 8
+      selector:
+        number:
+          min: 0.01
+          max: 100000
+          step: any
+          mode: box
+    unit:
+      name: Unit
+      description: Unit name (e.g. "Stück", "Röhren", "Scheiben", "Portionen", "g", "kg", "ml", "L").
+      required: true
+      example: "Stück"
+      selector:
+        text:
+    product_name:
+      name: Product name (optional)
+      description: Optional human-readable product name for display in the SKU overrides overview.
+      example: "Barilla Cannelloni"
+      selector:
+        text:
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+get_sku_custom_amounts:
+  name: Get SKU custom units & amounts
+  description: Return all stored per-SKU custom unit and amount definitions (optionally filtered to one SKU).
+  fields:
+    article_id:
+      name: Article ID (SKU)
+      description: Optional SKU to filter results.
+      example: 12345
+      selector:
+        number:
+          min: 1
+          mode: box
+    config_entry_id:
+      name: Account config entry ID
+      selector:
+        config_entry:
+          integration: flaschenpost
+
+delete_sku_custom_amount:
+  name: Delete SKU custom unit & amount
+  description: Delete a stored custom unit & amount override by entry ID, by SKU + unit, or all overrides for a SKU.
+  fields:
+    id:
+      name: Override entry ID
+      description: Specific entry ID returned by get_sku_custom_amounts.
+      selector:
+        number:
+          min: 1
+          mode: box
+    article_id:
+      name: Article ID (SKU)
+      description: Numeric Flaschenpost SKU / article ID.
+      example: 12345
+      selector:
+        number:
+          min: 1
+          mode: box
+    unit:
+      name: Unit (optional)
+      description: Optional unit to remove for this SKU (omit to remove all custom units for the SKU).
+      example: "Stück"
+      selector:
+        text:
     config_entry_id:
       name: Account config entry ID
       selector:

@@ -219,6 +219,73 @@ class FlaschenpostSqliteStorage:
                     ON order_list_items(list_name, created_at);"""
                 )
                 conn.execute(
+                    """CREATE TABLE IF NOT EXISTS sku_custom_amounts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        article_id INTEGER NOT NULL,
+                        unit TEXT NOT NULL,
+                        unit_normalized TEXT NOT NULL,
+                        amount REAL NOT NULL,
+                        product_name TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        UNIQUE(article_id, unit_normalized)
+                    );"""
+                )
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_sku_custom_amounts_article
+                    ON sku_custom_amounts(article_id);"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS catalog_categories_tree (
+                        warehouse_id INTEGER PRIMARY KEY NOT NULL,
+                        categories_json TEXT NOT NULL,
+                        synced_at TEXT NOT NULL
+                    );"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS catalog_subcategories (
+                        warehouse_id INTEGER NOT NULL,
+                        subcategory_id TEXT NOT NULL,
+                        top_category TEXT NOT NULL DEFAULT '',
+                        name TEXT NOT NULL DEFAULT '',
+                        category_path TEXT NOT NULL DEFAULT '',
+                        synced_at TEXT NOT NULL,
+                        product_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (warehouse_id, subcategory_id)
+                    );"""
+                )
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_catalog_subcategories_wh_synced
+                    ON catalog_subcategories(warehouse_id, synced_at);"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS catalog_products (
+                        warehouse_id INTEGER NOT NULL,
+                        article_id INTEGER NOT NULL,
+                        name TEXT NOT NULL DEFAULT '',
+                        is_available INTEGER NOT NULL DEFAULT 1,
+                        product_json TEXT NOT NULL,
+                        synced_at TEXT NOT NULL,
+                        PRIMARY KEY (warehouse_id, article_id)
+                    );"""
+                )
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_catalog_products_wh_avail
+                    ON catalog_products(warehouse_id, is_available);"""
+                )
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS catalog_product_subcategories (
+                        warehouse_id INTEGER NOT NULL,
+                        subcategory_id TEXT NOT NULL,
+                        article_id INTEGER NOT NULL,
+                        PRIMARY KEY (warehouse_id, subcategory_id, article_id)
+                    );"""
+                )
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_catalog_prod_sub_article
+                    ON catalog_product_subcategories(warehouse_id, article_id);"""
+                )
+                conn.execute(
                     """INSERT OR IGNORE INTO lists (name, random_enabled, random_count)
                     VALUES (?, 0, 1);""",
                     (DEFAULT_SHOPPING_LIST_NAME,),
@@ -489,6 +556,135 @@ class FlaschenpostSqliteStorage:
                 return cursor.rowcount > 0
 
         return await self._async_run(_mark)
+
+    async def async_get_sku_custom_amounts(
+        self, article_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Return custom SKU unit/amount overrides from SQLite."""
+        def _get() -> list[dict[str, Any]]:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            if article_id is not None:
+                cursor.execute(
+                    """SELECT id, article_id, unit, unit_normalized, amount, product_name, created_at, updated_at
+                       FROM sku_custom_amounts
+                       WHERE article_id = ?
+                       ORDER BY id ASC;""",
+                    (int(article_id),),
+                )
+            else:
+                cursor.execute(
+                    """SELECT id, article_id, unit, unit_normalized, amount, product_name, created_at, updated_at
+                       FROM sku_custom_amounts
+                       ORDER BY article_id ASC, id ASC;"""
+                )
+            return [
+                {
+                    "id": int(row["id"]),
+                    "article_id": int(row["article_id"]),
+                    "unit": str(row["unit"]),
+                    "unit_normalized": str(row["unit_normalized"]),
+                    "amount": float(row["amount"]),
+                    "product_name": str(row["product_name"] or ""),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+                for row in cursor.fetchall()
+            ]
+
+        return await self._async_run(_get)
+
+    async def async_set_sku_custom_amount(
+        self,
+        article_id: int,
+        amount: float,
+        unit: str,
+        unit_normalized: str,
+        product_name: str = "",
+    ) -> dict[str, Any]:
+        """Upsert a custom unit & amount per pack for a specific SKU."""
+        aid = int(article_id)
+        amt = float(amount)
+        if aid <= 0:
+            raise ValueError("article_id must be a positive integer")
+        if amt <= 0:
+            raise ValueError("amount must be greater than zero")
+        clean_unit = str(unit or "").strip()
+        clean_norm = str(unit_normalized or "").strip()
+        if not clean_unit or not clean_norm:
+            raise ValueError("unit cannot be empty")
+        clean_name = str(product_name or "").strip()
+
+        def _set() -> dict[str, Any]:
+            conn = self._get_connection()
+            with conn:
+                conn.execute(
+                    """INSERT INTO sku_custom_amounts (
+                        article_id, unit, unit_normalized, amount, product_name, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                    ON CONFLICT(article_id, unit_normalized) DO UPDATE SET
+                        unit = excluded.unit,
+                        amount = excluded.amount,
+                        product_name = CASE
+                            WHEN excluded.product_name != '' THEN excluded.product_name
+                            ELSE sku_custom_amounts.product_name
+                        END,
+                        updated_at = datetime('now');""",
+                    (aid, clean_unit, clean_norm, amt, clean_name),
+                )
+                cursor = conn.cursor()
+                cursor.execute(
+                    """SELECT id, article_id, unit, unit_normalized, amount, product_name, created_at, updated_at
+                       FROM sku_custom_amounts
+                       WHERE article_id = ? AND unit_normalized = ?;""",
+                    (aid, clean_norm),
+                )
+                row = cursor.fetchone()
+                return {
+                    "id": int(row["id"]),
+                    "article_id": int(row["article_id"]),
+                    "unit": str(row["unit"]),
+                    "unit_normalized": str(row["unit_normalized"]),
+                    "amount": float(row["amount"]),
+                    "product_name": str(row["product_name"] or ""),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+
+        return await self._async_run(_set)
+
+    async def async_delete_sku_custom_amount(
+        self,
+        *,
+        entry_id: int | None = None,
+        article_id: int | None = None,
+        unit_normalized: str | None = None,
+    ) -> bool:
+        """Delete a custom SKU unit/amount override by ID, by (article_id, unit_normalized), or all for article_id."""
+        def _del() -> bool:
+            conn = self._get_connection()
+            with conn:
+                cursor = conn.cursor()
+                if entry_id is not None:
+                    cursor.execute(
+                        "DELETE FROM sku_custom_amounts WHERE id = ?;",
+                        (int(entry_id),),
+                    )
+                elif article_id is not None and unit_normalized:
+                    cursor.execute(
+                        "DELETE FROM sku_custom_amounts WHERE article_id = ? AND unit_normalized = ?;",
+                        (int(article_id), str(unit_normalized)),
+                    )
+                elif article_id is not None:
+                    cursor.execute(
+                        "DELETE FROM sku_custom_amounts WHERE article_id = ?;",
+                        (int(article_id),),
+                    )
+                else:
+                    return False
+                return cursor.rowcount > 0
+
+        return await self._async_run(_del)
 
     async def async_record_orders(self, orders: list[dict[str, Any]]) -> None:
         """Upsert orders into SQLite storage for permanent historical reporting."""
@@ -901,3 +1097,324 @@ class FlaschenpostSqliteStorage:
         await self._async_run(_do_migration)
         _LOGGER.info("Successfully migrated legacy shopping list items into SQLite (%s)", self._db_path)
         return True
+
+    async def async_get_cached_category_tree(
+        self, warehouse_id: int
+    ) -> tuple[list[dict[str, Any]], str] | None:
+        """Return cached `(categories_tree, synced_at)` for a warehouse if present."""
+        wh_id = int(warehouse_id)
+
+        def _get() -> tuple[list[dict[str, Any]], str] | None:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT categories_json, synced_at FROM catalog_categories_tree WHERE warehouse_id = ?;",
+                (wh_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            try:
+                parsed = json.loads(row["categories_json"])
+            except Exception:
+                return None
+            if not isinstance(parsed, list):
+                return None
+            return parsed, str(row["synced_at"])
+
+        return await self._async_run(_get)
+
+    async def async_save_cached_category_tree(
+        self,
+        warehouse_id: int,
+        categories: list[dict[str, Any]],
+        synced_at: str,
+    ) -> None:
+        """Persist normalized warehouse category tree in SQLite."""
+        wh_id = int(warehouse_id)
+        payload = json.dumps(categories, ensure_ascii=False)
+
+        def _save() -> None:
+            conn = self._get_connection()
+            with conn:
+                conn.execute(
+                    """INSERT INTO catalog_categories_tree (warehouse_id, categories_json, synced_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(warehouse_id) DO UPDATE SET
+                        categories_json = excluded.categories_json,
+                        synced_at = excluded.synced_at;""",
+                    (wh_id, payload, str(synced_at)),
+                )
+
+        await self._async_run(_save)
+
+    async def async_get_cached_subcategories(
+        self,
+        warehouse_id: int,
+        subcategory_ids: list[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return cached subcategory sync metadata keyed by `subcategory_id`."""
+        wh_id = int(warehouse_id)
+        if subcategory_ids is not None and not subcategory_ids:
+            return {}
+
+        def _get() -> dict[str, dict[str, Any]]:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            out: dict[str, dict[str, Any]] = {}
+            if subcategory_ids is None:
+                cursor.execute(
+                    """SELECT subcategory_id, top_category, name, category_path, synced_at, product_count
+                       FROM catalog_subcategories
+                       WHERE warehouse_id = ?;""",
+                    (wh_id,),
+                )
+                rows = cursor.fetchall()
+            else:
+                rows = []
+                unique_sids = list(dict.fromkeys(str(s) for s in subcategory_ids))
+                for offset in range(0, len(unique_sids), 400):
+                    chunk = unique_sids[offset : offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f"""SELECT subcategory_id, top_category, name, category_path, synced_at, product_count
+                           FROM catalog_subcategories
+                           WHERE warehouse_id = ? AND subcategory_id IN ({placeholders});""",
+                        [wh_id, *chunk],
+                    )
+                    rows.extend(cursor.fetchall())
+
+            for row in rows:
+                sid = str(row["subcategory_id"])
+                out[sid] = {
+                    "subcategory_id": sid,
+                    "top_category": str(row["top_category"] or ""),
+                    "name": str(row["name"] or ""),
+                    "category_path": str(row["category_path"] or ""),
+                    "synced_at": str(row["synced_at"]),
+                    "product_count": int(row["product_count"] or 0),
+                }
+            return out
+
+        return await self._async_run(_get)
+
+    async def async_save_catalog_subcategory_batch(
+        self,
+        warehouse_id: int,
+        subcategory_batches: list[dict[str, Any]],
+        synced_at: str,
+    ) -> None:
+        """Atomically persist refreshed subcategories and their products into SQLite."""
+        if not subcategory_batches:
+            return
+        wh_id = int(warehouse_id)
+        now_iso = str(synced_at)
+
+        def _save() -> None:
+            conn = self._get_connection()
+            with conn:
+                for batch in subcategory_batches:
+                    sub_id = str(batch["subcategory_id"])
+                    products = batch.get("products") or []
+                    conn.execute(
+                        "DELETE FROM catalog_product_subcategories WHERE warehouse_id = ? AND subcategory_id = ?;",
+                        (wh_id, sub_id),
+                    )
+                    valid_count = 0
+                    for prod in products:
+                        if not isinstance(prod, dict) or prod.get("article_id") is None:
+                            continue
+                        aid = int(prod["article_id"])
+                        valid_count += 1
+                        conn.execute(
+                            """INSERT INTO catalog_products (
+                                warehouse_id, article_id, name, is_available, product_json, synced_at
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(warehouse_id, article_id) DO UPDATE SET
+                                name = excluded.name,
+                                is_available = excluded.is_available,
+                                product_json = excluded.product_json,
+                                synced_at = excluded.synced_at;""",
+                            (
+                                wh_id,
+                                aid,
+                                str(prod.get("name") or ""),
+                                int(bool(prod.get("is_available", True))),
+                                json.dumps(prod, ensure_ascii=False),
+                                now_iso,
+                            ),
+                        )
+                        conn.execute(
+                            """INSERT OR IGNORE INTO catalog_product_subcategories (
+                                warehouse_id, subcategory_id, article_id
+                            ) VALUES (?, ?, ?);""",
+                            (wh_id, sub_id, aid),
+                        )
+                    conn.execute(
+                        """INSERT INTO catalog_subcategories (
+                            warehouse_id, subcategory_id, top_category, name, category_path, synced_at, product_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(warehouse_id, subcategory_id) DO UPDATE SET
+                            top_category = excluded.top_category,
+                            name = excluded.name,
+                            category_path = excluded.category_path,
+                            synced_at = excluded.synced_at,
+                            product_count = excluded.product_count;""",
+                        (
+                            wh_id,
+                            sub_id,
+                            str(batch.get("top_category") or ""),
+                            str(batch.get("name") or ""),
+                            str(batch.get("category_path") or ""),
+                            now_iso,
+                            valid_count,
+                        ),
+                    )
+
+                # Prune products no longer linked to any synced subcategory in this warehouse
+                conn.execute(
+                    """DELETE FROM catalog_products
+                       WHERE warehouse_id = ?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM catalog_product_subcategories ps
+                             WHERE ps.warehouse_id = catalog_products.warehouse_id
+                               AND ps.article_id = catalog_products.article_id
+                         );""",
+                    (wh_id,),
+                )
+
+        await self._async_run(_save)
+
+    async def async_get_cached_catalog_products(
+        self,
+        warehouse_id: int,
+        subcategory_ids: list[str] | None = None,
+        *,
+        only_available: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Load cached warehouse catalog products (optionally scoped to `subcategory_ids`)."""
+        wh_id = int(warehouse_id)
+        if subcategory_ids is not None and not subcategory_ids:
+            return []
+
+        def _get() -> list[dict[str, Any]]:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            avail_clause = " AND p.is_available = 1" if only_available else ""
+            by_aid: dict[int, dict[str, Any]] = {}
+
+            if subcategory_ids is None:
+                cursor.execute(
+                    f"""SELECT p.article_id, p.product_json
+                       FROM catalog_products p
+                       WHERE p.warehouse_id = ?{avail_clause}
+                       ORDER BY p.article_id ASC;""",
+                    (wh_id,),
+                )
+                rows = cursor.fetchall()
+            else:
+                rows = []
+                unique_sids = list(dict.fromkeys(str(s) for s in subcategory_ids))
+                for offset in range(0, len(unique_sids), 400):
+                    chunk = unique_sids[offset : offset + 400]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f"""SELECT DISTINCT p.article_id, p.product_json
+                           FROM catalog_products p
+                           INNER JOIN catalog_product_subcategories ps
+                               ON p.warehouse_id = ps.warehouse_id
+                              AND p.article_id = ps.article_id
+                           WHERE p.warehouse_id = ?
+                             AND ps.subcategory_id IN ({placeholders}){avail_clause}
+                           ORDER BY p.article_id ASC;""",
+                        [wh_id, *chunk],
+                    )
+                    rows.extend(cursor.fetchall())
+
+            for row in rows:
+                aid = int(row["article_id"])
+                if aid in by_aid:
+                    continue
+                try:
+                    parsed = json.loads(row["product_json"])
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    by_aid[aid] = parsed
+
+            return [by_aid[aid] for aid in sorted(by_aid)]
+
+        return await self._async_run(_get)
+
+    async def async_update_cached_products(
+        self,
+        warehouse_id: int,
+        products: list[dict[str, Any]],
+        synced_at: str,
+    ) -> int:
+        """Refresh already-cached product rows in SQLite with freshly fetched live product cards."""
+        if not products:
+            return 0
+        wh_id = int(warehouse_id)
+        now_iso = str(synced_at)
+
+        def _update() -> int:
+            conn = self._get_connection()
+            updated = 0
+            with conn:
+                for prod in products:
+                    if not isinstance(prod, dict) or prod.get("article_id") is None:
+                        continue
+                    aid = int(prod["article_id"])
+                    # Strip ephemeral custom_amounts before storing raw cached summary
+                    raw_prod = {k: v for k, v in prod.items() if k != "custom_amounts"}
+                    cur = conn.execute(
+                        """UPDATE catalog_products
+                           SET name = ?, is_available = ?, product_json = ?, synced_at = ?
+                           WHERE warehouse_id = ? AND article_id = ?;""",
+                        (
+                            str(raw_prod.get("name") or ""),
+                            int(bool(raw_prod.get("is_available", True))),
+                            json.dumps(raw_prod, ensure_ascii=False),
+                            now_iso,
+                            wh_id,
+                            aid,
+                        ),
+                    )
+                    updated += cur.rowcount
+            return updated
+
+        return await self._async_run(_update)
+
+    async def async_clear_catalog_cache(
+        self, warehouse_id: int | None = None
+    ) -> None:
+        """Clear persisted catalog cache for one warehouse or all warehouses."""
+        def _clear() -> None:
+            conn = self._get_connection()
+            with conn:
+                if warehouse_id is None:
+                    conn.execute("DELETE FROM catalog_product_subcategories;")
+                    conn.execute("DELETE FROM catalog_products;")
+                    conn.execute("DELETE FROM catalog_subcategories;")
+                    conn.execute("DELETE FROM catalog_categories_tree;")
+                else:
+                    wh_id = int(warehouse_id)
+                    conn.execute(
+                        "DELETE FROM catalog_product_subcategories WHERE warehouse_id = ?;",
+                        (wh_id,),
+                    )
+                    conn.execute(
+                        "DELETE FROM catalog_products WHERE warehouse_id = ?;",
+                        (wh_id,),
+                    )
+                    conn.execute(
+                        "DELETE FROM catalog_subcategories WHERE warehouse_id = ?;",
+                        (wh_id,),
+                    )
+                    conn.execute(
+                        "DELETE FROM catalog_categories_tree WHERE warehouse_id = ?;",
+                        (wh_id,),
+                    )
+
+        await self._async_run(_clear)

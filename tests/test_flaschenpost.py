@@ -2365,7 +2365,7 @@ class TestFlaschenpostHelpers(unittest.TestCase):
 
             # Test command registration
             async_register_websocket_commands(mock_hass)  # type: ignore[arg-type]
-            self.assertEqual(len(registered_cmds), 21)
+            self.assertEqual(len(registered_cmds), 24)
 
             conn = _MockActiveConn()
 

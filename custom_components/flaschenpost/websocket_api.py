@@ -853,6 +853,122 @@ async def ws_delete_coupon(
         connection.send_error(msg["id"], "error", str(err))
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "flaschenpost/get_sku_custom_amounts",
+        vol.Optional("article_id"): vol.Coerce(int),
+        vol.Optional("config_entry_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_get_sku_custom_amounts(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Get all (or one SKU's) custom unit & amount overrides."""
+    try:
+        coord = _resolve_coord(hass, msg.get("config_entry_id"))
+        entries = await coord.shopping_list.async_get_sku_custom_amounts(
+            article_id=msg.get("article_id")
+        )
+        custom_units = coord.shopping_list.get_known_custom_units()
+        connection.send_result(
+            msg["id"],
+            {"custom_amounts": entries, "custom_units": custom_units},
+        )
+    except Exception as err:
+        _LOGGER.exception("Error in flaschenpost/get_sku_custom_amounts: %s", err)
+        connection.send_error(msg["id"], "error", str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "flaschenpost/set_sku_custom_amount",
+        vol.Required("article_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required("amount"): vol.All(vol.Coerce(float), vol.Range(min=0.0001)),
+        vol.Required("unit"): str,
+        vol.Optional("product_name"): str,
+        vol.Optional("config_entry_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_set_sku_custom_amount(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Create or update a custom unit & amount per pack for a specific SKU."""
+    try:
+        coord = _resolve_coord(hass, msg.get("config_entry_id"))
+        entry = await coord.shopping_list.async_set_sku_custom_amount(
+            article_id=int(msg["article_id"]),
+            amount=float(msg["amount"]),
+            unit=str(msg["unit"]),
+            product_name=str(msg.get("product_name") or ""),
+        )
+        all_entries = await coord.shopping_list.async_get_sku_custom_amounts()
+        custom_units = coord.shopping_list.get_known_custom_units()
+        connection.send_result(
+            msg["id"],
+            {
+                "entry": entry,
+                "custom_amounts": all_entries,
+                "custom_units": custom_units,
+            },
+        )
+    except Exception as err:
+        _LOGGER.exception("Error in flaschenpost/set_sku_custom_amount: %s", err)
+        connection.send_error(msg["id"], "error", str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "flaschenpost/delete_sku_custom_amount",
+        vol.Optional("entry_id"): vol.Coerce(int),
+        vol.Optional("article_id"): vol.Coerce(int),
+        vol.Optional("unit"): str,
+        vol.Optional("config_entry_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_delete_sku_custom_amount(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Delete a custom SKU unit/amount override."""
+    try:
+        coord = _resolve_coord(hass, msg.get("config_entry_id"))
+        entry_id = msg.get("entry_id")
+        article_id = msg.get("article_id")
+        if entry_id is None and article_id is None:
+            connection.send_error(
+                msg["id"],
+                "invalid_input",
+                "Either entry_id or article_id must be provided",
+            )
+            return
+        deleted = await coord.shopping_list.async_delete_sku_custom_amount(
+            entry_id=entry_id,
+            article_id=article_id,
+            unit=msg.get("unit"),
+        )
+        all_entries = await coord.shopping_list.async_get_sku_custom_amounts()
+        custom_units = coord.shopping_list.get_known_custom_units()
+        connection.send_result(
+            msg["id"],
+            {
+                "deleted": deleted,
+                "custom_amounts": all_entries,
+                "custom_units": custom_units,
+            },
+        )
+    except Exception as err:
+        _LOGGER.exception("Error in flaschenpost/delete_sku_custom_amount: %s", err)
+        connection.send_error(msg["id"], "error", str(err))
+
+
 def async_register_websocket_commands(hass: HomeAssistant) -> None:
     """Register all Flaschenpost WebSocket commands."""
     commands = [
@@ -877,6 +993,9 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         ws_get_coupons,
         ws_add_coupon,
         ws_delete_coupon,
+        ws_get_sku_custom_amounts,
+        ws_set_sku_custom_amount,
+        ws_delete_sku_custom_amount,
     ]
     for cmd in commands:
         websocket_api.async_register_command(hass, cmd)
