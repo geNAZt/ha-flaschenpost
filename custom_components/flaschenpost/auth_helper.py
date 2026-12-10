@@ -763,7 +763,7 @@ def main() -> int:
     proc: subprocess.Popen[Any] | None = None
     cdp: _CdpClient | None = None
 
-    print("Opening browser for Flaschenpost login...")
+    print(f"Opening {Path(browser).name} for Flaschenpost login...")
     if ACCOUNT_EMAIL:
         print(f"Please sign in as {ACCOUNT_EMAIL} and solve any Cloudflare check.")
     else:
@@ -778,7 +778,9 @@ def main() -> int:
                 f"--user-data-dir={profile_dir}",
                 "--no-first-run",
                 "--no-default-browser-check",
-                LOGIN_URL,
+                "--new-window",
+                "--window-size=900,800",
+                f"--app={LOGIN_URL}",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -789,6 +791,10 @@ def main() -> int:
             cdp.call("Network.enable", timeout=5.0)
         except Exception:
             # Non-fatal (e.g. browser-level fallback target); cookie polling still captures full session.
+            pass
+        try:
+            cdp.call("Page.bringToFront", timeout=2.0)
+        except Exception:
             pass
 
         login_request_ids: set[str] = set()
