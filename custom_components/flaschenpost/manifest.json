@@ -4,7 +4,7 @@
   "categories": ["productivity_information.shopping_groceries"],
   "codeowners": ["@geNAZt"],
   "config_flow": true,
-  "dependencies": ["http"],
+  "dependencies": ["http", "repairs"],
   "documentation": "https://github.com/geNAZt/ha-flaschenpost",
   "integration_type": "service",
   "iot_class": "cloud_polling",

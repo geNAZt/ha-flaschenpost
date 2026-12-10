@@ -27,6 +27,8 @@ if "voluptuous" not in sys.modules:
     vol.Coerce = lambda t: t
     vol.Range = lambda **kw: None
     vol.In = lambda *args: None
+    vol.Schema = lambda s, **kw: s
+    vol.Invalid = ValueError
     sys.modules["voluptuous"] = vol
 
 if "homeassistant" not in sys.modules:
@@ -70,16 +72,74 @@ if "homeassistant" not in sys.modules:
     sys.modules["homeassistant.util"] = ha_util
     sys.modules["homeassistant.util.dt"] = ha_dt
 
+    ha_flow = types.ModuleType("homeassistant.data_entry_flow")
+    class AbortFlow(Exception):
+        pass
+    ha_flow.AbortFlow = AbortFlow
+    ha_flow.FlowResult = dict
+    sys.modules["homeassistant.data_entry_flow"] = ha_flow
+
+    class _BaseMockFlow:
+        def __init__(self) -> None:
+            self.hass: Any = None
+            self.context: dict[str, Any] = {}
+
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+        def async_abort(self, *, reason: str, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "abort", "reason": reason, **kwargs}
+
+        def async_update_reload_and_abort(self, entry: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "abort", "reason": "reauth_successful", "entry": entry, **kwargs}
+
+        async def async_set_unique_id(self, unique_id: str | None = None) -> None:
+            self._unique_id = unique_id
+
+        def _abort_if_unique_id_configured(self) -> None:
+            pass
+
+    class ConfigFlow(_BaseMockFlow):
+        def __init_subclass__(cls, domain: str | None = None, **kwargs: Any) -> None:
+            super().__init_subclass__(**kwargs)
+            cls.DOMAIN = domain
+
+    class OptionsFlow(_BaseMockFlow):
+        pass
+
     ha_cfg = types.ModuleType("homeassistant.config_entries")
     ha_cfg.ConfigEntry = object
+    ha_cfg.ConfigFlow = ConfigFlow
+    ha_cfg.OptionsFlow = OptionsFlow
+    ha_cfg.ConfigFlowResult = dict
     sys.modules["homeassistant.config_entries"] = ha_cfg
 
+    class ConfigEntryAuthFailed(Exception):
+        pass
+
+    class ConfigEntryNotReady(Exception):
+        pass
+
+    class HomeAssistantError(Exception):
+        pass
+
+    class ServiceValidationError(HomeAssistantError):
+        pass
+
     ha_exc = types.ModuleType("homeassistant.exceptions")
-    ha_exc.ConfigEntryAuthFailed = Exception
+    ha_exc.ConfigEntryAuthFailed = ConfigEntryAuthFailed
+    ha_exc.ConfigEntryNotReady = ConfigEntryNotReady
+    ha_exc.HomeAssistantError = HomeAssistantError
+    ha_exc.ServiceValidationError = ServiceValidationError
     sys.modules["homeassistant.exceptions"] = ha_exc
 
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_coord = types.ModuleType("homeassistant.helpers.update_coordinator")
+    class UpdateFailed(Exception):
+        pass
     class DataUpdateCoordinator:
         def __init__(self, hass: Any, logger: Any, name: str, update_interval: Any = None) -> None:
             self.hass = hass
@@ -92,17 +152,96 @@ if "homeassistant" not in sys.modules:
             return cls
         async def async_request_refresh(self) -> None:
             pass
+        async def async_config_entry_first_refresh(self) -> None:
+            try:
+                self.data = await self._async_update_data()  # type: ignore[attr-defined]
+            except UpdateFailed as err:
+                raise ConfigEntryNotReady(str(err)) from err
     class CoordinatorEntity:
         def __init__(self, coordinator: Any, *args: Any, **kwargs: Any) -> None:
             self.coordinator = coordinator
         def __class_getitem__(cls, item: Any) -> Any:
             return cls
     ha_coord.DataUpdateCoordinator = DataUpdateCoordinator
-    ha_coord.UpdateFailed = Exception
+    ha_coord.UpdateFailed = UpdateFailed
     ha_coord.CoordinatorEntity = CoordinatorEntity
     ha_helpers.update_coordinator = ha_coord
     sys.modules["homeassistant.helpers"] = ha_helpers
     sys.modules["homeassistant.helpers.update_coordinator"] = ha_coord
+
+    ha_sel = types.ModuleType("homeassistant.helpers.selector")
+    class TextSelectorConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.config = kwargs
+    class TextSelector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+    class LocationSelectorConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.config = kwargs
+    class LocationSelector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+    ha_sel.TextSelectorConfig = TextSelectorConfig
+    ha_sel.TextSelector = TextSelector
+    ha_sel.LocationSelectorConfig = LocationSelectorConfig
+    ha_sel.LocationSelector = LocationSelector
+    ha_helpers.selector = ha_sel
+    sys.modules["homeassistant.helpers.selector"] = ha_sel
+
+    ha_storage = types.ModuleType("homeassistant.helpers.storage")
+    class Store:
+        def __init__(self, hass: Any, version: int, key: str) -> None:
+            self.hass = hass
+            self.version = version
+            self.key = key
+        def _bucket(self) -> dict[str, Any]:
+            if not hasattr(self.hass, "_mock_store"):
+                self.hass._mock_store = {}
+            return self.hass._mock_store
+        async def async_load(self) -> Any:
+            return self._bucket().get(self.key)
+        async def async_save(self, data: Any) -> None:
+            self._bucket()[self.key] = data
+        async def async_remove(self) -> None:
+            self._bucket().pop(self.key, None)
+    ha_storage.Store = Store
+    ha_helpers.storage = ha_storage
+    sys.modules["homeassistant.helpers.storage"] = ha_storage
+
+    ha_ir = types.ModuleType("homeassistant.helpers.issue_registry")
+    class IssueSeverity:
+        CRITICAL = "critical"
+        ERROR = "error"
+        WARNING = "warning"
+    def async_create_issue(hass: Any, domain: str, issue_id: str, **kwargs: Any) -> None:
+        if not hasattr(hass, "_mock_issues"):
+            hass._mock_issues = {}
+        hass._mock_issues[(domain, issue_id)] = kwargs
+    def async_delete_issue(hass: Any, domain: str, issue_id: str) -> None:
+        if hasattr(hass, "_mock_issues"):
+            hass._mock_issues.pop((domain, issue_id), None)
+    ha_ir.IssueSeverity = IssueSeverity
+    ha_ir.async_create_issue = async_create_issue
+    ha_ir.async_delete_issue = async_delete_issue
+    ha_helpers.issue_registry = ha_ir
+    sys.modules["homeassistant.helpers.issue_registry"] = ha_ir
+
+    ha_http = types.ModuleType("homeassistant.components.http")
+    class HomeAssistantView:
+        url: str = ""
+        name: str = ""
+        requires_auth: bool = True
+    ha_http.HomeAssistantView = HomeAssistantView
+    ha_comp.http = ha_http
+    sys.modules["homeassistant.components.http"] = ha_http
+
+    ha_repairs = types.ModuleType("homeassistant.components.repairs")
+    class RepairsFlow(_BaseMockFlow):
+        pass
+    ha_repairs.RepairsFlow = RepairsFlow
+    ha_comp.repairs = ha_repairs
+    sys.modules["homeassistant.components.repairs"] = ha_repairs
 
     ha_sensor = types.ModuleType("homeassistant.components.sensor")
     class SensorEntity:
@@ -167,7 +306,7 @@ if "custom_components.flaschenpost" not in sys.modules:
     fp_pkg.__path__ = [str(_PKG_DIR)]
     sys.modules.setdefault("custom_components", cc_pkg)
     sys.modules["custom_components.flaschenpost"] = fp_pkg
-    for mod_name in ("const", "api", "shopping_list", "storage", "coordinator", "entity", "sensor", "button", "event", "websocket_api"):
+    for mod_name in ("const", "api", "shopping_list", "storage", "coordinator", "auth_helper", "entity", "sensor", "button", "event", "websocket_api", "repairs", "config_flow"):
         spec = importlib.util.spec_from_file_location(
             f"custom_components.flaschenpost.{mod_name}",
             _PKG_DIR / f"{mod_name}.py",
@@ -180,6 +319,7 @@ if "custom_components.flaschenpost" not in sys.modules:
 from custom_components.flaschenpost.api import (
     FlaschenpostApiClient,
     FlaschenpostAuthError,
+    FlaschenpostCloudflareError,
     FlaschenpostError,
     cents_to_eur,
     compute_basket_class,
@@ -1555,7 +1695,9 @@ class TestFlaschenpostHelpers(unittest.TestCase):
 
     def test_3ds_required_flow_event_and_completion(self) -> None:
         """Verify 3DS event entity trigger, bus fire, polling completion, and complete_3ds_order service."""
-        from custom_components.flaschenpost.event import Flaschenpost3dsRequiredEventEntity
+        from custom_components.flaschenpost.event import (
+            Flaschenpost3dsRequiredEventEntity,
+        )
 
         async def _run() -> None:
             client = FlaschenpostApiClient(email="test@example.com", password="secret")
@@ -3965,6 +4107,941 @@ class TestFlaschenpostHelpers(unittest.TestCase):
             self.assertIn("/webshop-checkout-api/api/v1/address/isInPolygonDeliveryArea/51.96, 7.62", urls)
 
         asyncio.run(_run())
+
+
+    def test_parse_manual_auth_input_formats(self) -> None:
+        """Verify parse_manual_auth_input handles refresh JSON, login JSON, JWT, Cookie, and cURL."""
+        import base64
+
+        from custom_components.flaschenpost.api import parse_manual_auth_input
+
+        header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+        payload = base64.urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip("=")
+        sample_jwt = f"{header}.{payload}.sig_123"
+
+        # 1. /api/account/refresh JSON
+        p1 = parse_manual_auth_input(
+            json.dumps({"token": sample_jwt, "refreshToken": "rt-json-1"})
+        )
+        self.assertEqual(p1["bearer_token"], sample_jwt)
+        self.assertEqual(p1["refresh_token"], "rt-json-1")
+
+        # 2. /api/account/login JSON
+        p2 = parse_manual_auth_input(
+            json.dumps(
+                {
+                    "bearerToken": sample_jwt,
+                    "webUserExternalGuid": "guid-login",
+                    "userId": 77,
+                }
+            )
+        )
+        self.assertEqual(p2["bearer_token"], sample_jwt)
+        self.assertEqual(p2["web_user_guid"], "guid-login")
+        self.assertEqual(p2["customer_id"], 77)
+
+        # 3. Raw JWT & Bearer prefix
+        p3 = parse_manual_auth_input(f"Bearer {sample_jwt}")
+        self.assertEqual(p3["bearer_token"], sample_jwt)
+        p4 = parse_manual_auth_input(sample_jwt)
+        self.assertEqual(p4["bearer_token"], sample_jwt)
+
+        # 4. Cookie header string
+        p5 = parse_manual_auth_input(
+            "Cookie: .AspNetCore.Cookies=sess_abc; refreshToken=rt-cookie; fp-account-fid=guid-cookie"
+        )
+        self.assertEqual(p5["cookies"][".AspNetCore.Cookies"], "sess_abc")
+        self.assertEqual(p5["refresh_token"], "rt-cookie")
+        self.assertEqual(p5["web_user_guid"], "guid-cookie")
+
+        # 5. Copy as cURL (multiline)
+        curl_cmd = (
+            f"curl 'https://www.flaschenpost.de/api/myaccount' \\\n"
+            f"  -H 'authorization: Bearer {sample_jwt}' \\\n"
+            f"  -H 'cookie: refreshToken=rt-curl; fp-account-fid=guid-curl'"
+        )
+        p6 = parse_manual_auth_input(curl_cmd)
+        self.assertEqual(p6["bearer_token"], sample_jwt)
+        self.assertEqual(p6["refresh_token"], "rt-curl")
+        self.assertEqual(p6["web_user_guid"], "guid-curl")
+
+        # 6. Invalid inputs raise ValueError
+        for bad in ("", "   ", "{not valid", "{}", "hello world"):
+            with self.assertRaises(ValueError):
+                parse_manual_auth_input(bad)
+
+    def test_cloudflare_429_lockout_refresh_priority_and_manual_auth(self) -> None:
+        """Verify 429 Cloudflare guard stops login retries, prefers /refresh, and recovers via manual auth."""
+        import base64
+
+        def _make_jwt(exp: int) -> str:
+            h = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+            p = (
+                base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode())
+                .decode()
+                .rstrip("=")
+            )
+            return f"{h}.{p}.sig"
+
+        async def _run() -> None:
+            class _Resp:
+                def __init__(
+                    self,
+                    status: int,
+                    body: Any,
+                    *,
+                    headers: dict[str, str] | None = None,
+                    content_type: str = "application/json",
+                ) -> None:
+                    self.status = status
+                    self._body = body
+                    self.headers = {"Content-Type": content_type, **(headers or {})}
+
+                async def json(self) -> Any:
+                    return self._body
+
+                async def text(self) -> str:
+                    return (
+                        self._body
+                        if isinstance(self._body, str)
+                        else json.dumps(self._body)
+                    )
+
+                async def __aenter__(self) -> _Resp:
+                    return self
+
+                async def __aexit__(self, *args: Any) -> None:
+                    pass
+
+            class _FakeCookie:
+                def __init__(self, key: str, value: str) -> None:
+                    self.key = key
+                    self.value = value
+
+            class _Sess:
+                def __init__(self, handler: Any) -> None:
+                    self._handler = handler
+                    self.cookie_jar: list[_FakeCookie] = []
+                    self.calls: list[tuple[str, str, dict[str, str]]] = []
+                    self.closed = False
+
+                def post(
+                    self, url: str, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any
+                ) -> _Resp:
+                    self.calls.append(("POST", url, headers or {}))
+                    return self._handler("POST", url, headers or {})
+
+                def get(
+                    self, url: str, headers: dict[str, str] | None = None, **kwargs: Any
+                ) -> _Resp:
+                    self.calls.append(("GET", url, headers or {}))
+                    return self._handler("GET", url, headers or {})
+
+                def request(
+                    self, method: str, url: str, params: Any = None, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any
+                ) -> _Resp:
+                    self.calls.append((method, url, headers or {}))
+                    return self._handler(method, url, headers or {})
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            # 1. HTTP 429 + cf-mitigated: challenge blocks future logins without new HTTP calls
+            login_attempts = 0
+            blocked_reasons: list[str] = []
+            saved_states: list[dict[str, Any]] = []
+
+            def _cf_handler(method: str, url: str, headers: dict[str, str]) -> _Resp:
+                nonlocal login_attempts
+                if url.endswith("/api/account/login"):
+                    login_attempts += 1
+                    return _Resp(
+                        429,
+                        "Just a moment...",
+                        headers={"cf-mitigated": "challenge", "server": "cloudflare"},
+                        content_type="text/html",
+                    )
+                return _Resp(404, {})
+
+            sess1 = _Sess(_cf_handler)
+            client = FlaschenpostApiClient(
+                email="user@example.com",
+                password="pw",
+                session=sess1,  # type: ignore[arg-type]
+                on_session_update=lambda st: saved_states.append(st),
+                on_login_blocked=lambda r: blocked_reasons.append(r),
+            )
+            with self.assertRaises(FlaschenpostCloudflareError):
+                await client.async_login()
+
+            self.assertTrue(client.login_blocked)
+            self.assertEqual(login_attempts, 1)
+            self.assertEqual(len(blocked_reasons), 1)
+            self.assertTrue(saved_states[-1]["login_blocked"])
+
+            # Subsequent login or API calls must NOT touch /api/account/login again
+            with self.assertRaises(FlaschenpostCloudflareError):
+                await client.async_login()
+            with self.assertRaises(FlaschenpostCloudflareError):
+                await client.async_get_my_account()
+            self.assertEqual(login_attempts, 1)
+
+            # 2. Restored expiring JWT + refreshToken uses /api/account/refresh instead of /login
+            expired_jwt = _make_jwt(1000)
+            fresh_jwt = _make_jwt(4102444800)
+            refresh_calls = 0
+
+            def _refresh_handler(method: str, url: str, headers: dict[str, str]) -> _Resp:
+                nonlocal refresh_calls
+                if url.endswith("/api/account/login"):
+                    raise AssertionError("POST /api/account/login must not be called")
+                if url.endswith("/api/account/refresh"):
+                    refresh_calls += 1
+                    return _Resp(200, {"token": fresh_jwt, "refreshToken": "rt-new"})
+                if url.endswith("/api/myaccount"):
+                    if headers.get("Authorization") == f"Bearer {fresh_jwt}":
+                        return _Resp(200, {"externalId": "guid-ok", "addresses": []})
+                    return _Resp(401, {"status": 401})
+                return _Resp(404, {})
+
+            client2 = FlaschenpostApiClient(
+                email="user@example.com",
+                password="pw",
+                session=_Sess(_refresh_handler),  # type: ignore[arg-type]
+            )
+            client2.restore_session_state(
+                {
+                    "bearer_token": expired_jwt,
+                    "refresh_token": "rt-old",
+                    "cookies": {"refreshToken": "rt-old"},
+                    "login_blocked": True,
+                    "login_blocked_reason": "HTTP 429",
+                }
+            )
+            acc = await client2.async_get_my_account()
+            self.assertEqual(acc["externalId"], "guid-ok")
+            self.assertEqual(refresh_calls, 1)
+
+            # 3. async_apply_manual_auth verifies /api/myaccount, rolls back on 401, succeeds on valid token
+            manual_login_hits = 0
+
+            def _manual_handler(method: str, url: str, headers: dict[str, str]) -> _Resp:
+                nonlocal manual_login_hits
+                if url.endswith("/api/account/login"):
+                    manual_login_hits += 1
+                    return _Resp(429, "blocked")
+                if url.endswith("/api/myaccount"):
+                    if headers.get("Authorization") == f"Bearer {fresh_jwt}":
+                        return _Resp(200, {"externalId": "guid-recovered", "addresses": []})
+                    return _Resp(401, {"status": 401})
+                return _Resp(404, {})
+
+            client3 = FlaschenpostApiClient(
+                email="user@example.com",
+                password="pw",
+                session=_Sess(_manual_handler),  # type: ignore[arg-type]
+            )
+            client3.restore_session_state(
+                {
+                    "bearer_token": "old-tok",
+                    "login_blocked": True,
+                    "login_blocked_reason": "Cloudflare 429",
+                }
+            )
+            with self.assertRaises(FlaschenpostAuthError):
+                await client3.async_apply_manual_auth(json.dumps({"token": expired_jwt}))
+            # Rollback must preserve lockout & old token
+            self.assertTrue(client3.login_blocked)
+            self.assertEqual(client3._bearer_token, "old-tok")
+            self.assertEqual(manual_login_hits, 0)
+
+            recovered_acc = await client3.async_apply_manual_auth(
+                json.dumps({"token": fresh_jwt, "refreshToken": "rt-manual"})
+            )
+            self.assertEqual(recovered_acc["externalId"], "guid-recovered")
+            self.assertFalse(client3.login_blocked)
+            self.assertIsNone(client3.login_blocked_reason)
+            self.assertEqual(client3.web_user_guid, "guid-recovered")
+            self.assertEqual(manual_login_hits, 0)
+
+        asyncio.run(_run())
+
+    def test_coordinator_cloudflare_repair_pause_and_resume(self) -> None:
+        """Verify coordinator pauses polling and creates/clears Repair issue on Cloudflare error."""
+        from homeassistant.exceptions import ConfigEntryAuthFailed
+        from homeassistant.helpers.update_coordinator import UpdateFailed
+
+        from custom_components.flaschenpost.const import (
+            DOMAIN,
+            ISSUE_CLOUDFLARE_LOGIN_REQUIRED,
+            SCAN_INTERVAL_IDLE,
+        )
+        from custom_components.flaschenpost.coordinator import get_cloudflare_issue_id
+
+        async def _run() -> None:
+            hass = types.SimpleNamespace(bus=types.SimpleNamespace(async_fire=lambda *a, **kw: None))
+            entry = types.SimpleNamespace(
+                entry_id="entry-cf-1",
+                title="user@example.com",
+                data={"email": "user@example.com"},
+                options={},
+            )
+
+            class _MockClient:
+                login_blocked = False
+                login_blocked_reason: str | None = None
+                has_session_credentials = False
+                warehouse_id = 12
+
+                def __init__(self) -> None:
+                    self.account_calls = 0
+
+                async def async_get_my_account(self) -> dict[str, Any]:
+                    self.account_calls += 1
+                    self.login_blocked = True
+                    self.login_blocked_reason = "HTTP 429 Cloudflare"
+                    raise FlaschenpostCloudflareError("HTTP 429 Cloudflare")
+
+            client = _MockClient()
+            coord = FlaschenpostCoordinator(
+                hass=hass,  # type: ignore[arg-type]
+                entry=entry,  # type: ignore[arg-type]
+                client=client,  # type: ignore[arg-type]
+                shopping_list=None,  # type: ignore[arg-type]
+            )
+
+            # First failure raises UpdateFailed (NOT ConfigEntryAuthFailed), pauses polling, creates issue
+            with self.assertRaises(UpdateFailed) as ctx:
+                await coord._async_update_data()
+            self.assertNotIsInstance(ctx.exception, ConfigEntryAuthFailed)
+            self.assertTrue(coord.cloudflare_repair_required)
+            self.assertIsNone(coord.update_interval)
+            self.assertIsNotNone(coord.data)
+            issue_id = get_cloudflare_issue_id("entry-cf-1")
+            self.assertTrue(issue_id.startswith(ISSUE_CLOUDFLARE_LOGIN_REQUIRED))
+            self.assertIn((DOMAIN, issue_id), hass._mock_issues)
+            issue_kwargs = hass._mock_issues[(DOMAIN, issue_id)]
+            self.assertTrue(issue_kwargs["is_fixable"])
+            self.assertEqual(issue_kwargs["data"]["entry_id"], "entry-cf-1")
+
+            # Subsequent update short-circuits without calling client API
+            prev_calls = client.account_calls
+            with self.assertRaises(UpdateFailed):
+                await coord._async_update_data()
+            self.assertEqual(client.account_calls, prev_calls)
+
+            # Resuming after repair clears issue, restores interval, and triggers refresh
+            refreshed = 0
+
+            async def _fake_refresh() -> None:
+                nonlocal refreshed
+                refreshed += 1
+
+            coord.async_request_refresh = _fake_refresh  # type: ignore[method-assign]
+            await coord.async_resume_after_repair()
+            self.assertFalse(coord.cloudflare_repair_required)
+            self.assertEqual(coord.update_interval, SCAN_INTERVAL_IDLE)
+            self.assertNotIn((DOMAIN, issue_id), hass._mock_issues)
+            self.assertEqual(refreshed, 1)
+
+        asyncio.run(_run())
+
+    def test_repair_flow_and_config_flow_manual_auth(self) -> None:
+        """Verify RepairsFlow and ConfigFlow manual_auth handle Cloudflare 429 end-to-end."""
+        from custom_components.flaschenpost.config_flow import FlaschenpostConfigFlow
+        from custom_components.flaschenpost.const import (
+            AUTH_STORAGE_KEY_PREFIX,
+            AUTH_STORAGE_VERSION,
+            CONF_EMAIL,
+            CONF_PASSWORD,
+            DOMAIN,
+            FLASCHENPOST_LOGIN_URL,
+        )
+        from custom_components.flaschenpost.coordinator import (
+            async_create_cloudflare_repair_issue,
+            get_cloudflare_issue_id,
+        )
+        from custom_components.flaschenpost.repairs import async_create_fix_flow
+
+        async def _run() -> None:
+            # 1. Repairs flow test
+            entry = types.SimpleNamespace(
+                entry_id="entry-rep-1",
+                title="buyer@example.com",
+                data={CONF_EMAIL: "buyer@example.com", CONF_PASSWORD: "pw"},
+                options={},
+            )
+
+            class _FakeRepairClient:
+                def __init__(self) -> None:
+                    self.login_blocked = True
+                    self.resumed_called = False
+
+                async def async_apply_manual_auth(self, raw_input: str) -> dict[str, Any]:
+                    if raw_input == "bad-format":
+                        raise ValueError("Invalid")
+                    if raw_input == "rejected-token":
+                        raise FlaschenpostAuthError("Rejected")
+                    self.login_blocked = False
+                    return {"externalId": "guid-rep-1"}
+
+                def export_session_state(self) -> dict[str, Any]:
+                    return {
+                        "bearer_token": "tok-new",
+                        "refresh_token": "rt-new",
+                        "login_blocked": False,
+                    }
+
+            fake_client = _FakeRepairClient()
+            resumed = 0
+
+            async def _resume() -> None:
+                nonlocal resumed
+                resumed += 1
+
+            coord = types.SimpleNamespace(
+                client=fake_client,
+                async_resume_after_repair=_resume,
+            )
+            hass = types.SimpleNamespace(
+                data={DOMAIN: {"entry-rep-1": coord}},
+                config=types.SimpleNamespace(latitude=52.5, longitude=13.4),
+                config_entries=types.SimpleNamespace(
+                    async_get_entry=lambda eid: entry if eid == "entry-rep-1" else None
+                ),
+            )
+            async_create_cloudflare_repair_issue(hass, entry, "HTTP 429")  # type: ignore[arg-type]
+            issue_id = get_cloudflare_issue_id("entry-rep-1")
+
+            flow = await async_create_fix_flow(hass, issue_id, {"entry_id": "entry-rep-1"})  # type: ignore[arg-type]
+            flow.hass = hass
+
+            form = await flow.async_step_init()
+            self.assertEqual(form["type"], "form")
+            self.assertEqual(
+                form["description_placeholders"]["login_url"],
+                FLASCHENPOST_LOGIN_URL,
+            )
+            self.assertIn(
+                "/api/flaschenpost/auth_helper/",
+                form["description_placeholders"]["helper_url"],
+            )
+            self.assertIn(
+                "python3 -",
+                form["description_placeholders"]["helper_command"],
+            )
+            # Submitting empty before helper completes shows waiting_for_helper
+            err_wait = await flow.async_step_init({"token_input": ""})
+            self.assertEqual(err_wait["errors"]["base"], "waiting_for_helper")
+
+            err_fmt = await flow.async_step_init({"token_input": "bad-format"})
+            self.assertEqual(err_fmt["errors"]["base"], "invalid_token_format")
+
+            err_auth = await flow.async_step_init({"token_input": "rejected-token"})
+            self.assertEqual(err_auth["errors"]["base"], "invalid_auth")
+
+            ok_res = await flow.async_step_init({"token_input": '{"token": "tok-new"}'})
+            self.assertEqual(ok_res["type"], "create_entry")
+            self.assertEqual(resumed, 1)
+            self.assertNotIn((DOMAIN, issue_id), hass._mock_issues)
+            self.assertEqual(
+                hass._mock_store[f"{AUTH_STORAGE_KEY_PREFIX}_entry-rep-1"]["bearer_token"],
+                "tok-new",
+            )
+            self.assertEqual(AUTH_STORAGE_VERSION, 1)
+
+            # 2. ConfigFlow initial setup -> Cloudflare 429 -> manual_auth -> location
+            orig_login = FlaschenpostApiClient.async_login
+            orig_manual = FlaschenpostApiClient.async_apply_manual_auth
+            orig_cart = FlaschenpostApiClient.async_get_cart
+            orig_pm = FlaschenpostApiClient.async_get_saved_payment_methods
+            try:
+                async def _cf_login(self_client: FlaschenpostApiClient) -> dict[str, Any]:
+                    raise FlaschenpostCloudflareError("HTTP 429")
+
+                async def _ok_manual(
+                    self_client: FlaschenpostApiClient, raw_input: str
+                ) -> dict[str, Any]:
+                    self_client._bearer_token = "tok-cf-flow"
+                    self_client._web_user_guid = "guid-cf-flow"
+                    return {"externalId": "guid-cf-flow", "addresses": []}
+
+                async def _ok_cart(self_client: FlaschenpostApiClient) -> dict[str, Any]:
+                    return {"id": "cart-1", "custom": {"fields": {"RecentlyUsedWarehouseId": 42}}}
+
+                async def _ok_pm(self_client: FlaschenpostApiClient) -> list[dict[str, Any]]:
+                    return []
+
+                FlaschenpostApiClient.async_login = _cf_login  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_apply_manual_auth = _ok_manual  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_cart = _ok_cart  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_saved_payment_methods = _ok_pm  # type: ignore[method-assign]
+
+                cfg_flow = FlaschenpostConfigFlow()
+                cfg_flow.hass = hass
+                step1 = await cfg_flow.async_step_user(
+                    {CONF_EMAIL: "buyer@example.com", CONF_PASSWORD: "pw"}
+                )
+                self.assertEqual(step1["type"], "form")
+                self.assertEqual(step1["step_id"], "manual_auth")
+
+                step2 = await cfg_flow.async_step_manual_auth(
+                    {"token_input": '{"token": "tok-cf-flow"}'}
+                )
+                self.assertEqual(step2["type"], "form")
+                self.assertEqual(step2["step_id"], "location")
+                self.assertEqual(cfg_flow._warehouse_id, 42)
+                if cfg_flow._client:
+                    await cfg_flow._client.async_close()
+
+                # 3. Reauth flow -> Cloudflare 429 -> manual_auth -> abort & save store
+                async_create_cloudflare_repair_issue(hass, entry, "HTTP 429")  # type: ignore[arg-type]
+                reauth_flow = FlaschenpostConfigFlow()
+                reauth_flow.hass = hass
+                reauth_flow.context = {"entry_id": "entry-rep-1"}
+                r1 = await reauth_flow.async_step_reauth({})
+                self.assertEqual(r1["step_id"], "reauth_confirm")
+                r2 = await reauth_flow.async_step_reauth_confirm(
+                    {CONF_PASSWORD: "new-pw"}
+                )
+                self.assertEqual(r2["step_id"], "manual_auth")
+                r3 = await reauth_flow.async_step_manual_auth(
+                    {"token_input": '{"token": "tok-reauth"}'}
+                )
+                self.assertEqual(r3["type"], "abort")
+                self.assertEqual(r3["reason"], "reauth_successful")
+                self.assertNotIn((DOMAIN, issue_id), hass._mock_issues)
+            finally:
+                FlaschenpostApiClient.async_login = orig_login  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_apply_manual_auth = orig_manual  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_cart = orig_cart  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_saved_payment_methods = orig_pm  # type: ignore[method-assign]
+
+        asyncio.run(_run())
+
+    def test_manifest_and_translations_valid_for_repairs(self) -> None:
+        """Verify manifest.json and translation files meet hassfest requirements for repairs."""
+        manifest = json.loads((_PKG_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("repairs", manifest["dependencies"])
+
+        for rel in ("strings.json", "translations/en.json", "translations/de.json"):
+            data = json.loads((_PKG_DIR / rel).read_text(encoding="utf-8"))
+            self.assertIn("manual_auth", data["config"]["step"])
+            self.assertIn("invalid_token_format", data["config"]["error"])
+            self.assertIn("invalid_token_auth", data["config"]["error"])
+            issue = data["issues"]["cloudflare_login_required"]
+            self.assertIn("title", issue)
+            self.assertIn("fix_flow", issue)
+            # Hassfest forbids top-level 'description' on fixable issues alongside 'fix_flow'
+            self.assertNotIn("description", issue)
+            self.assertIn("init", issue["fix_flow"]["step"])
+
+
+
+    def test_cookie_only_session_works_without_refresh_endpoint(self) -> None:
+        """Verify cookie-only sessions and expired JWT + cookie sessions work when /api/account/refresh is 404 HTML."""
+        import base64
+
+        h = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+        p = base64.urlsafe_b64encode(b'{"exp":1000}').decode().rstrip("=")
+        expired_jwt = f"{h}.{p}.sig"
+
+        async def _run() -> None:
+            class _Resp:
+                def __init__(self, status: int, body: Any, content_type: str = "application/json") -> None:
+                    self.status = status
+                    self._body = body
+                    self.headers = {"Content-Type": content_type}
+
+                async def json(self) -> Any:
+                    return self._body
+
+                async def text(self) -> str:
+                    return self._body if isinstance(self._body, str) else json.dumps(self._body)
+
+                async def __aenter__(self) -> _Resp:
+                    return self
+
+                async def __aexit__(self, *args: Any) -> None:
+                    pass
+
+            class _Sess:
+                def __init__(self, handler: Any) -> None:
+                    self._handler = handler
+                    self.cookie_jar: list[Any] = []
+                    self.closed = False
+
+                def get(self, url: str, headers: dict[str, str] | None = None, **kwargs: Any) -> _Resp:
+                    return self._handler("GET", url, headers or {})
+
+                def post(self, url: str, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any) -> _Resp:
+                    return self._handler("POST", url, headers or {})
+
+                def request(self, method: str, url: str, params: Any = None, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any) -> _Resp:
+                    return self._handler(method, url, headers or {})
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            seen_auth_headers: list[str | None] = []
+
+            def _handler(method: str, url: str, headers: dict[str, str]) -> _Resp:
+                if url.endswith("/api/account/login"):
+                    raise AssertionError("Must not hit /api/account/login")
+                if url.endswith("/api/account/refresh"):
+                    return _Resp(200, "<!DOCTYPE html><html>404</html>", content_type="text/html")
+                if url.endswith("/api/myaccount"):
+                    seen_auth_headers.append(headers.get("Authorization"))
+                    if headers.get("Authorization") == f"Bearer {expired_jwt}":
+                        return _Resp(401, {"status": 401})
+                    return _Resp(200, {"externalId": "guid-cookie-only", "addresses": []})
+                return _Resp(404, {})
+
+            # 1. Cookie-only manual auth (dict payload like the local helper sends)
+            client = FlaschenpostApiClient(
+                email="u@example.com",
+                password="pw",
+                session=_Sess(_handler),  # type: ignore[arg-type]
+            )
+            acc = await client.async_apply_manual_auth(
+                {"cookies": {".AspNetCore.Cookies": "session-cookie-val", "fp-account-fid": "guid-cookie-only"}}
+            )
+            self.assertEqual(acc["externalId"], "guid-cookie-only")
+            self.assertFalse(client.login_blocked)
+            self.assertTrue(client.has_session_credentials)
+
+            # 2. Restored expired JWT + .AspNetCore.Cookies drops expired bearer and succeeds via cookies
+            client2 = FlaschenpostApiClient(
+                email="u@example.com",
+                password="pw",
+                session=_Sess(_handler),  # type: ignore[arg-type]
+            )
+            client2.restore_session_state(
+                {
+                    "bearer_token": expired_jwt,
+                    "cookies": {".AspNetCore.Cookies": "session-cookie-val"},
+                    "login_blocked": True,
+                }
+            )
+            acc2 = await client2.async_get_my_account()
+            self.assertEqual(acc2["externalId"], "guid-cookie-only")
+            self.assertIsNone(client2._bearer_token)
+            self.assertIsNone(seen_auth_headers[-1])
+
+        asyncio.run(_run())
+
+    def test_auth_helper_views_callback_and_cdp_websocket(self) -> None:
+        """Verify one-time helper script view, callback view (repair + config_flow), and stdlib CDP WS client."""
+        import base64
+        import hashlib
+        import socket
+        import struct
+        import threading
+
+        from custom_components.flaschenpost.auth_helper import (
+            FlaschenpostAuthCallbackView,
+            FlaschenpostAuthHelperScriptView,
+            async_register_auth_helper_views,
+            create_auth_callback_session,
+            render_login_helper_script,
+        )
+        from custom_components.flaschenpost.config_flow import FlaschenpostConfigFlow
+        from custom_components.flaschenpost.const import (
+            AUTH_STORAGE_KEY_PREFIX,
+            CONF_EMAIL,
+            CONF_PASSWORD,
+            DOMAIN,
+        )
+        from custom_components.flaschenpost.coordinator import (
+            async_create_cloudflare_repair_issue,
+            get_cloudflare_issue_id,
+        )
+        from custom_components.flaschenpost.repairs import async_create_fix_flow
+
+        # 1. Verify rendered helper script compiles cleanly and its stdlib RFC 6455 CDP WS client works
+        script_src = render_login_helper_script(
+            callback_url="http://127.0.0.1:8123/api/flaschenpost/auth_callback/tok123",
+            email="u@example.com",
+        )
+        ns: dict[str, Any] = {}
+        exec(compile(script_src, "flaschenpost_login_helper.py", "exec"), ns)
+        self.assertEqual(ns["CALLBACK_URL"], "http://127.0.0.1:8123/api/flaschenpost/auth_callback/tok123")
+
+        # Spin up a tiny loopback RFC 6455 server to test _CdpClient (handshake, masked frame, >125B frame, ping/pong)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        ws_port = srv.getsockname()[1]
+
+        def _send_server_frame(conn: socket.socket, payload: bytes, opcode: int = 0x1) -> None:
+            hdr = bytearray([0x80 | opcode])
+            n = len(payload)
+            if n < 126:
+                hdr.append(n)
+            else:
+                hdr.append(126)
+                hdr.extend(struct.pack("!H", n))
+            conn.sendall(bytes(hdr) + payload)
+
+        def _recv_client_frame(conn: socket.socket) -> tuple[int, bytes]:
+            def _exact(k: int) -> bytes:
+                out = bytearray()
+                while len(out) < k:
+                    chunk = conn.recv(k - len(out))
+                    if not chunk:
+                        raise EOFError
+                    out.extend(chunk)
+                return bytes(out)
+
+            b0, b1 = _exact(2)
+            opcode = b0 & 0x0F
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", _exact(2))[0]
+            mask = _exact(4)
+            data = _exact(length)
+            return opcode, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+        server_done = threading.Event()
+
+        def _ws_server() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                raw = b""
+                while b"\r\n\r\n" not in raw:
+                    raw += conn.recv(4096)
+                key = ""
+                for line in raw.decode("latin1").split("\r\n"):
+                    if line.lower().startswith("sec-websocket-key:"):
+                        key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(
+                    hashlib.sha1(
+                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+                    ).digest()
+                ).decode("ascii")
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                _, req_bytes = _recv_client_frame(conn)
+                req = json.loads(req_bytes.decode("utf-8"))
+                # Send a PING first, then an event, then a >125-byte response payload
+                _send_server_frame(conn, b"hi", opcode=0x9)
+                pong_op, _ = _recv_client_frame(conn)
+                assert pong_op == 0xA
+                _send_server_frame(
+                    conn,
+                    json.dumps(
+                        {"method": "Network.responseReceived", "params": {"ok": True}}
+                    ).encode("utf-8"),
+                )
+                big_cookie = "x" * 200
+                _send_server_frame(
+                    conn,
+                    json.dumps(
+                        {
+                            "id": req["id"],
+                            "result": {
+                                "cookies": [
+                                    {
+                                        "domain": ".flaschenpost.de",
+                                        "name": ".AspNetCore.Cookies",
+                                        "value": big_cookie,
+                                    },
+                                    {
+                                        "domain": ".other.de",
+                                        "name": "ignore",
+                                        "value": "1",
+                                    },
+                                ]
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                server_done.wait(timeout=2.0)
+            srv.close()
+
+        t = threading.Thread(target=_ws_server, daemon=True)
+        t.start()
+        cdp = ns["_CdpClient"](f"ws://127.0.0.1:{ws_port}/devtools/page/1")
+        try:
+            cookies = ns["_extract_fp_cookies"](cdp)
+            self.assertEqual(cookies, {".AspNetCore.Cookies": "x" * 200})
+            events = cdp.pop_events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["method"], "Network.responseReceived")
+        finally:
+            server_done.set()
+            cdp.close()
+        t.join(timeout=2.0)
+
+        # 2. Verify HA HTTP views & end-to-end repair + config_flow callback auto-completion
+        async def _run() -> None:
+            registered_views: list[Any] = []
+            entry = types.SimpleNamespace(
+                entry_id="entry-auto-1",
+                title="auto@example.com",
+                data={CONF_EMAIL: "auto@example.com", CONF_PASSWORD: "pw"},
+                options={},
+            )
+
+            class _AutoRepairClient:
+                def __init__(self) -> None:
+                    self.login_blocked = True
+                    self.has_session_credentials = False
+
+                async def async_apply_manual_auth(self, payload: Any) -> dict[str, Any]:
+                    if isinstance(payload, dict) and payload.get("bad"):
+                        raise FlaschenpostAuthError("Rejected")
+                    self.login_blocked = False
+                    self.has_session_credentials = True
+                    return {"externalId": "guid-auto-1"}
+
+                def export_session_state(self) -> dict[str, Any]:
+                    return {
+                        "bearer_token": "tok-auto",
+                        "cookies": {".AspNetCore.Cookies": "c-auto"},
+                        "login_blocked": False,
+                    }
+
+            resumed = 0
+
+            async def _resume() -> None:
+                nonlocal resumed
+                resumed += 1
+                coord.cloudflare_repair_required = False
+
+            client = _AutoRepairClient()
+            coord = types.SimpleNamespace(
+                client=client,
+                cloudflare_repair_required=True,
+                async_resume_after_repair=_resume,
+            )
+            hass = types.SimpleNamespace(
+                data={DOMAIN: {"entry-auto-1": coord}},
+                http=types.SimpleNamespace(register_view=lambda v: registered_views.append(v)),
+                config=types.SimpleNamespace(latitude=52.5, longitude=13.4),
+                config_entries=types.SimpleNamespace(
+                    async_get_entry=lambda eid: entry if eid == "entry-auto-1" else None
+                ),
+            )
+
+            async_register_auth_helper_views(hass)  # type: ignore[arg-type]
+            self.assertEqual(len(registered_views), 2)
+
+            async_create_cloudflare_repair_issue(hass, entry, "HTTP 429")  # type: ignore[arg-type]
+            issue_id = get_cloudflare_issue_id("entry-auto-1")
+            flow = await async_create_fix_flow(hass, issue_id, {"entry_id": "entry-auto-1"})  # type: ignore[arg-type]
+            flow.hass = hass
+            form = await flow.async_step_init()
+            token = form["description_placeholders"]["helper_url"].rsplit("/", 1)[-1]
+
+            class _FakeReq:
+                def __init__(self, body_obj: Any = None) -> None:
+                    self.app = {"hass": hass}
+                    self.headers = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "ha.example.com"}
+                    self.scheme = "http"
+                    self.host = "127.0.0.1:8123"
+                    self._body = json.dumps(body_obj) if body_obj is not None else ""
+
+                async def text(self) -> str:
+                    return self._body
+
+            # GET script view returns tailored script pointing to https://ha.example.com
+            script_view = FlaschenpostAuthHelperScriptView()
+            script_resp = await script_view.get(_FakeReq(), token)  # type: ignore[arg-type]
+            self.assertEqual(script_resp.status, 200)
+            self.assertIn(
+                f"https://ha.example.com/api/flaschenpost/auth_callback/{token}",
+                script_resp.text,
+            )
+
+            # Invalid token returns 404
+            bad_resp = await script_view.get(_FakeReq(), "does-not-exist")  # type: ignore[arg-type]
+            self.assertEqual(bad_resp.status, 404)
+
+            # POST callback with rejected auth returns 401 and keeps session open
+            cb_view = FlaschenpostAuthCallbackView()
+            rej_resp = await cb_view.post(_FakeReq({"bad": True}), token)  # type: ignore[arg-type]
+            self.assertEqual(rej_resp.status, 401)
+
+            # POST callback with valid captured cookies + token resumes HA automatically
+            ok_resp = await cb_view.post(
+                _FakeReq({"bearer_token": "tok-auto", "cookies": {".AspNetCore.Cookies": "c-auto"}}),  # type: ignore[arg-type]
+                token,
+            )
+            self.assertEqual(ok_resp.status, 200)
+            self.assertEqual(resumed, 1)
+            self.assertNotIn((DOMAIN, issue_id), hass._mock_issues)
+            self.assertEqual(
+                hass._mock_store[f"{AUTH_STORAGE_KEY_PREFIX}_entry-auto-1"]["bearer_token"],
+                "tok-auto",
+            )
+
+            # Reusing completed token returns 410 Gone
+            reuse_resp = await cb_view.post(_FakeReq({"cookies": {".AspNetCore.Cookies": "c-auto"}}), token)  # type: ignore[arg-type]
+            self.assertEqual(reuse_resp.status, 410)
+
+            # Clicking Submit with empty input in the still-open Repair dialog closes it cleanly
+            done_res = await flow.async_step_init({"token_input": ""})
+            self.assertEqual(done_res["type"], "create_entry")
+
+            # 3. ConfigFlow manual_auth auto-completes from callback session on empty Submit
+            orig_manual = FlaschenpostApiClient.async_apply_manual_auth
+            orig_cart = FlaschenpostApiClient.async_get_cart
+            orig_pm = FlaschenpostApiClient.async_get_saved_payment_methods
+            try:
+                async def _ok_manual(self_c: FlaschenpostApiClient, payload: Any) -> dict[str, Any]:
+                    self_c._bearer_token = "tok-cfg-auto"
+                    self_c._web_user_guid = "guid-cfg-auto"
+                    self_c._restored_cookies = {".AspNetCore.Cookies": "c-cfg"}
+                    return {"externalId": "guid-cfg-auto", "addresses": []}
+
+                async def _ok_cart(self_c: FlaschenpostApiClient) -> dict[str, Any]:
+                    return {"id": "cart-auto", "custom": {"fields": {"RecentlyUsedWarehouseId": 99}}}
+
+                async def _ok_pm(self_c: FlaschenpostApiClient) -> list[dict[str, Any]]:
+                    return []
+
+                FlaschenpostApiClient.async_apply_manual_auth = _ok_manual  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_cart = _ok_cart  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_saved_payment_methods = _ok_pm  # type: ignore[method-assign]
+
+                cfg_flow = FlaschenpostConfigFlow()
+                cfg_flow.hass = hass
+                cfg_flow._email = "auto@example.com"
+                cfg_flow._password = "pw"
+                m_form = await cfg_flow.async_step_manual_auth()
+                cfg_token = m_form["description_placeholders"]["helper_url"].rsplit("/", 1)[-1]
+
+                cb_cfg = await cb_view.post(
+                    _FakeReq({"cookies": {".AspNetCore.Cookies": "c-cfg"}}),  # type: ignore[arg-type]
+                    cfg_token,
+                )
+                self.assertEqual(cb_cfg.status, 200)
+
+                # User clicks Submit with empty box -> advances directly to location step!
+                loc_step = await cfg_flow.async_step_manual_auth({"token_input": ""})
+                self.assertEqual(loc_step["type"], "form")
+                self.assertEqual(loc_step["step_id"], "location")
+                self.assertEqual(cfg_flow._warehouse_id, 99)
+                if cfg_flow._client:
+                    await cfg_flow._client.async_close()
+            finally:
+                FlaschenpostApiClient.async_apply_manual_auth = orig_manual  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_cart = orig_cart  # type: ignore[method-assign]
+                FlaschenpostApiClient.async_get_saved_payment_methods = orig_pm  # type: ignore[method-assign]
+
+            # Unused helper create check
+            s_extra = create_auth_callback_session(hass, mode="config_flow", email="x@y.de")  # type: ignore[arg-type]
+            self.assertFalse(s_extra.is_expired())
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

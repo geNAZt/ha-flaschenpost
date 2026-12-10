@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,12 +16,20 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import FlaschenpostApiClient, FlaschenpostAuthError, FlaschenpostError
+from .api import (
+    FlaschenpostApiClient,
+    FlaschenpostAuthError,
+    FlaschenpostCloudflareError,
+    FlaschenpostError,
+)
 from .const import (
     CONF_DEFAULT_PAYMENT,
+    CONF_EMAIL,
     CONF_IBAN_LAST4,
     CONF_STORED_PAYMENT_ID,
     DOMAIN,
+    FLASCHENPOST_LOGIN_URL,
+    ISSUE_CLOUDFLARE_LOGIN_REQUIRED,
     PAYMENT_CREDIT_CARD,
     SCAN_INTERVAL_ACTIVE_DELIVERY,
     SCAN_INTERVAL_IDLE,
@@ -28,6 +37,62 @@ from .const import (
 from .shopping_list import FlaschenpostShoppingListManager
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def get_cloudflare_issue_id(entry_id: str) -> str:
+    """Return the Repair issue ID for a config entry."""
+    return f"{ISSUE_CLOUDFLARE_LOGIN_REQUIRED}_{entry_id}"
+
+
+def async_create_cloudflare_repair_issue(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    reason: str | None = None,
+) -> None:
+    """Create a fixable Home Assistant Repair issue for Cloudflare login challenge."""
+    try:
+        from homeassistant.helpers import issue_registry as ir
+    except ImportError:
+        return
+    if not hasattr(ir, "async_create_issue"):
+        return
+
+    entry_id = getattr(entry, "entry_id", "")
+    entry_data = getattr(entry, "data", None) or {}
+    email = str(entry_data.get(CONF_EMAIL) or getattr(entry, "title", "") or "Flaschenpost")
+
+    kwargs: dict[str, Any] = {
+        "is_fixable": True,
+        "is_persistent": True,
+        "severity": ir.IssueSeverity.ERROR,
+        "translation_key": ISSUE_CLOUDFLARE_LOGIN_REQUIRED,
+        "translation_placeholders": {
+            "email": email,
+            "login_url": FLASCHENPOST_LOGIN_URL,
+            "reason": reason or "HTTP 429 / Cloudflare captcha challenge",
+        },
+        "data": {"entry_id": entry_id},
+    }
+    if "config_entry_id" in inspect.signature(ir.async_create_issue).parameters:
+        kwargs["config_entry_id"] = entry_id
+
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        get_cloudflare_issue_id(entry_id),
+        **kwargs,
+    )
+
+
+def async_clear_cloudflare_repair_issue(hass: HomeAssistant, entry_id: str) -> None:
+    """Remove any active Cloudflare repair issue for a config entry."""
+    try:
+        from homeassistant.helpers import issue_registry as ir
+    except ImportError:
+        return
+    if not hasattr(ir, "async_delete_issue"):
+        return
+    ir.async_delete_issue(hass, DOMAIN, get_cloudflare_issue_id(entry_id))
 
 
 @dataclass
@@ -69,10 +134,29 @@ class FlaschenpostCoordinator(DataUpdateCoordinator[FlaschenpostSnapshot]):
         self.client = client
         self.shopping_list = shopping_list
         self.last_update_success_time: datetime | None = None
+        self.cloudflare_repair_required: bool = False
         self._item_consumed_listeners: list[Callable[[dict[str, Any]], None]] = []
         self._3ds_required_listeners: list[Callable[[dict[str, Any]], None]] = []
         if self.shopping_list and hasattr(self.shopping_list, "register_item_consumed_callback"):
             self.shopping_list.register_item_consumed_callback(self.async_on_item_consumed)
+
+    def pause_for_cloudflare_repair(self, reason: str | None = None) -> None:
+        """Stop periodic polling and raise a Repair issue until a human solves Cloudflare."""
+        self.cloudflare_repair_required = True
+        self.update_interval = None
+        if self.data is None:
+            self.data = FlaschenpostSnapshot()
+        self.last_update_success = False
+        if self.hass and self.config_entry:
+            async_create_cloudflare_repair_issue(self.hass, self.config_entry, reason)
+
+    async def async_resume_after_repair(self) -> None:
+        """Clear Repair state, restore polling interval, and refresh immediately."""
+        self.cloudflare_repair_required = False
+        self.update_interval = SCAN_INTERVAL_IDLE
+        if self.hass and self.config_entry:
+            async_clear_cloudflare_repair_issue(self.hass, self.config_entry.entry_id)
+        await self.async_request_refresh()
 
     def register_3ds_required_listener(
         self, listener: Callable[[dict[str, Any]], None]
@@ -141,6 +225,16 @@ class FlaschenpostCoordinator(DataUpdateCoordinator[FlaschenpostSnapshot]):
 
     async def _async_update_data(self) -> FlaschenpostSnapshot:
         """Fetch latest account, cart, active order tracking, history, and slots."""
+        if getattr(self.client, "login_blocked", False) and not getattr(
+            self.client, "has_session_credentials", True
+        ):
+            reason = getattr(self.client, "login_blocked_reason", None)
+            self.pause_for_cloudflare_repair(reason)
+            raise UpdateFailed(
+                reason
+                or "Flaschenpost login paused; complete Cloudflare verification in Repairs"
+            )
+
         try:
             account = await self.client.async_get_my_account()
             cart = await self.client.async_get_cart()
@@ -210,6 +304,12 @@ class FlaschenpostCoordinator(DataUpdateCoordinator[FlaschenpostSnapshot]):
                 self.update_interval = desired_interval
 
             self.last_update_success_time = dt_util.utcnow()
+            if self.cloudflare_repair_required:
+                self.cloudflare_repair_required = False
+                if self.hass and self.config_entry:
+                    async_clear_cloudflare_repair_issue(
+                        self.hass, self.config_entry.entry_id
+                    )
 
             return FlaschenpostSnapshot(
                 account=account,
@@ -223,6 +323,9 @@ class FlaschenpostCoordinator(DataUpdateCoordinator[FlaschenpostSnapshot]):
                 slots_response=slots_resp,
                 available_slots=available_slots,
             )
+        except FlaschenpostCloudflareError as err:
+            self.pause_for_cloudflare_repair(str(err))
+            raise UpdateFailed(str(err)) from err
         except FlaschenpostAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except FlaschenpostError as err:

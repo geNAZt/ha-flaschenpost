@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import json
 import logging
 import math
 import re
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
 
 from .const import (
     ADYEN_CLIENT_KEY,
@@ -71,8 +75,235 @@ class FlaschenpostAuthError(FlaschenpostError):
     """Authentication or authorization error."""
 
 
+class FlaschenpostCloudflareError(FlaschenpostAuthError):
+    """Cloudflare 429 / challenge / captcha guard blocking headless login."""
+
+
 class FlaschenpostOrderError(FlaschenpostError):
     """Checkout or ordering validation error."""
+
+
+_KNOWN_AUTH_COOKIE_KEYS = {
+    ".AspNetCore.Cookies",
+    "refreshToken",
+    "fp-account-fid",
+    ".Fp.Session",
+    "cf_clearance",
+}
+_COOKIE_ATTR_NAMES = {
+    "path",
+    "domain",
+    "expires",
+    "max-age",
+    "samesite",
+    "secure",
+    "httponly",
+    "priority",
+}
+_CLOUDFLARE_BODY_MARKERS = (
+    "challenges.cloudflare.com",
+    "cf-chl-",
+    "__cf_chl_",
+    "just a moment...",
+    "attention required! | cloudflare",
+    "cf-mitigated",
+)
+_JWT_REGEX = re.compile(r"\b(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b")
+
+
+def _has_cf_mitigated_challenge(headers: Mapping[str, str] | None) -> bool:
+    if not headers:
+        return False
+    for key, val in headers.items():
+        if str(key).lower() == "cf-mitigated" and "challenge" in str(val).lower():
+            return True
+    return False
+
+
+def _is_cloudflare_challenge(
+    status: int,
+    headers: Mapping[str, str] | None,
+    body_text: str = "",
+    *,
+    is_auth_endpoint: bool = False,
+) -> bool:
+    """Return True if HTTP response indicates Cloudflare rate-limit / captcha challenge."""
+    if _has_cf_mitigated_challenge(headers):
+        return True
+    if status == 429 and is_auth_endpoint:
+        return True
+    lower = (body_text or "").lower()
+    if status in (403, 429, 503) and any(marker in lower for marker in _CLOUDFLARE_BODY_MARKERS):
+        return True
+    return bool(is_auth_endpoint and status in (400, 403) and "captcha" in lower)
+
+
+def _jwt_is_expiring_soon(token: str | None, margin_seconds: int = 60) -> bool:
+    """Decode JWT `exp` claim without external libraries to check near-expiry."""
+    if not token or token.count(".") != 2:
+        return False
+    try:
+        payload_b64 = token.split(".")[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8"))
+        exp = payload.get("exp")
+        if isinstance(exp, (int, float)):
+            return time.time() >= float(exp) - margin_seconds
+    except Exception:
+        return False
+    return False
+
+
+def _parse_cookie_string(raw_cookies: str) -> dict[str, str]:
+    """Parse a `Cookie:` header string into `{name: value}` pairs."""
+    out: dict[str, str] = {}
+    cleaned = raw_cookies.strip()
+    if cleaned.lower().startswith("cookie:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    for part in cleaned.split(";"):
+        item = part.strip()
+        if not item or "=" not in item:
+            continue
+        name, val = item.split("=", 1)
+        name = name.strip()
+        val = val.strip()
+        if not name or name.lower() in _COOKIE_ATTR_NAMES:
+            continue
+        out[name] = val
+    return out
+
+
+def parse_manual_auth_input(raw_input: str) -> dict[str, Any]:
+    """Parse `/api/account/refresh` JSON, raw JWT/Bearer token, Cookie header, or cURL."""
+    cleaned = (raw_input or "").strip()
+    if not cleaned:
+        raise ValueError("Empty authentication input")
+
+    bearer_token: str | None = None
+    refresh_token: str | None = None
+    web_user_guid: str | None = None
+    customer_id: int | None = None
+    cookies: dict[str, str] = {}
+
+    # 1. JSON payload from `/api/account/refresh` or `/api/account/login`
+    if cleaned.startswith("{"):
+        try:
+            data = json.loads(cleaned)
+        except json.JSONDecodeError as err:
+            raise ValueError("Invalid JSON payload") from err
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object")
+
+        raw_tok = (
+            data.get("token")
+            or data.get("bearerToken")
+            or data.get("bearer_token")
+            or data.get("access_token")
+            or data.get("accessToken")
+        )
+        if isinstance(raw_tok, str) and raw_tok.strip():
+            bearer_token = raw_tok.strip()
+            if bearer_token.lower().startswith("bearer "):
+                bearer_token = bearer_token[7:].strip()
+
+        raw_ref = data.get("refreshToken") or data.get("refresh_token")
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            refresh_token = raw_ref.strip()
+
+        raw_guid = data.get("webUserExternalGuid") or data.get("web_user_guid")
+        if isinstance(raw_guid, str) and raw_guid.strip():
+            web_user_guid = raw_guid.strip()
+
+        if data.get("userId") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                customer_id = int(data["userId"])
+
+        raw_cookies = data.get("cookies")
+        if isinstance(raw_cookies, dict):
+            for ck, cv in raw_cookies.items():
+                if ck and cv is not None:
+                    cookies[str(ck).strip()] = str(cv).strip()
+        elif isinstance(raw_cookies, list):
+            for item in raw_cookies:
+                if isinstance(item, dict):
+                    ck = item.get("name") or item.get("key")
+                    cv = item.get("value")
+                    if ck and cv is not None:
+                        cookies[str(ck).strip()] = str(cv).strip()
+
+        if not bearer_token and not refresh_token and not cookies:
+            raise ValueError("JSON does not contain token, refreshToken, or cookies")
+
+        return {
+            "bearer_token": bearer_token,
+            "refresh_token": refresh_token,
+            "web_user_guid": web_user_guid,
+            "customer_id": customer_id,
+            "cookies": cookies,
+        }
+
+    # 2. `Copy as cURL` command
+    if cleaned.lower().startswith("curl ") or "curl '" in cleaned.lower() or 'curl "' in cleaned.lower():
+        unwrapped = re.sub(r"\\\r?\n", " ", cleaned)
+        auth_match = re.search(
+            r"(?:-H|--header)\s+['\"]authorization:\s*bearer\s+([^'\"]+)['\"]",
+            unwrapped,
+            re.IGNORECASE,
+        )
+        if auth_match:
+            bearer_token = auth_match.group(1).strip()
+
+        cookie_header_matches = re.findall(
+            r"(?:-H|--header)\s+['\"]cookie:\s*([^'\"]+)['\"]",
+            unwrapped,
+            re.IGNORECASE,
+        )
+        cookie_flag_matches = re.findall(
+            r"(?:^|\s)(?:-b|--cookie)\s+['\"]([^'\"]+)['\"]",
+            unwrapped,
+        )
+        for c_str in cookie_header_matches + cookie_flag_matches:
+            cookies.update(_parse_cookie_string(c_str))
+
+    # 3. Raw Cookie header or `k=v; ...`
+    if not cookies and not bearer_token:
+        lower_cleaned = cleaned.lower()
+        looks_like_cookie = (
+            lower_cleaned.startswith("cookie:")
+            or (";" in cleaned and "=" in cleaned)
+            or any(f"{k}=" in cleaned for k in _KNOWN_AUTH_COOKIE_KEYS)
+        )
+        if looks_like_cookie:
+            cookies.update(_parse_cookie_string(cleaned))
+
+    # 4. Raw Bearer token or JWT
+    if not bearer_token and not cookies:
+        candidate = cleaned.strip().strip("'\"")
+        if candidate.lower().startswith("bearer "):
+            candidate = candidate[7:].strip()
+        jwt_match = _JWT_REGEX.search(candidate)
+        if jwt_match:
+            bearer_token = jwt_match.group(1)
+        elif cleaned.lower().startswith("bearer ") and candidate and " " not in candidate:
+            bearer_token = candidate
+
+    if not refresh_token and cookies.get("refreshToken"):
+        refresh_token = cookies["refreshToken"]
+    if not web_user_guid and cookies.get("fp-account-fid"):
+        web_user_guid = cookies["fp-account-fid"]
+
+    if not bearer_token and not refresh_token and not cookies:
+        raise ValueError(
+            "Input does not contain a valid Flaschenpost token, refresh JSON, Cookie header, or cURL command"
+        )
+
+    return {
+        "bearer_token": bearer_token,
+        "refresh_token": refresh_token,
+        "web_user_guid": web_user_guid,
+        "customer_id": customer_id,
+        "cookies": cookies,
+    }
 
 
 def cents_to_eur(money: dict[str, Any] | int | float | None) -> float:
@@ -795,6 +1026,8 @@ class FlaschenpostApiClient:
         base_url: str = BASE_URL,
         default_payment_method: str | None = None,
         stored_payment_id: str | None = None,
+        on_session_update: Callable[[dict[str, Any]], Any] | None = None,
+        on_login_blocked: Callable[[str], Any] | None = None,
     ) -> None:
         """Initialize the client with credentials and dedicated cookie session."""
         self._email = email
@@ -803,13 +1036,19 @@ class FlaschenpostApiClient:
         self._owns_session = session is None
         self._session = session
         self._bearer_token: str | None = None
+        self._refresh_token: str | None = None
+        self._restored_cookies: dict[str, str] = {}
         self._web_user_guid: str | None = None
         self._session_guid: str = str(uuid.uuid4())
         self._cart_id: str | None = None
         self._warehouse_id: int | None = None
         self._customer_id: int | None = None
+        self._login_blocked: bool = False
+        self._login_blocked_reason: str | None = None
         self._categories_cache: dict[int, list[dict[str, Any]]] = {}
         self._auth_lock = asyncio.Lock()
+        self._on_session_update = on_session_update
+        self._on_login_blocked = on_login_blocked
         self.default_payment_method: str | None = default_payment_method
         self.stored_payment_id: str | None = stored_payment_id
 
@@ -823,9 +1062,126 @@ class FlaschenpostApiClient:
         """Return customer's local warehouse ID discovered from cart/account."""
         return self._warehouse_id
 
+    @property
+    def login_blocked(self) -> bool:
+        """Return True when automatic login is paused due to Cloudflare 429/challenge."""
+        return self._login_blocked
+
+    @property
+    def login_blocked_reason(self) -> str | None:
+        """Return human-readable reason why automatic login is paused."""
+        return self._login_blocked_reason
+
+    @property
+    def has_session_credentials(self) -> bool:
+        """Return True if a bearer token or refresh credentials exist without logging in."""
+        return bool(self._bearer_token or self._has_refresh_credentials())
+
+    def _collect_cookies(self) -> dict[str, str]:
+        cookies = dict(self._restored_cookies)
+        if self._session and getattr(self._session, "cookie_jar", None):
+            for cookie in self._session.cookie_jar:
+                key = getattr(cookie, "key", None)
+                val = getattr(cookie, "value", None)
+                if key and val is not None:
+                    cookies[str(key)] = str(val)
+        return cookies
+
+    def _has_cookie_session(self) -> bool:
+        cookies = self._collect_cookies()
+        return bool(
+            cookies.get(".AspNetCore.Cookies") or cookies.get(".Fp.Session")
+        )
+
+    def _has_refresh_token(self) -> bool:
+        if self._refresh_token:
+            return True
+        return bool(self._collect_cookies().get("refreshToken"))
+
+    def _has_refresh_credentials(self) -> bool:
+        return self._has_refresh_token() or self._has_cookie_session()
+
+    def _apply_cookies_to_jar(self, cookies: Mapping[str, str]) -> None:
+        if not cookies:
+            return
+        clean = {str(k): str(v) for k, v in cookies.items() if k and v is not None}
+        self._restored_cookies.update(clean)
+        if self._session and getattr(self._session, "cookie_jar", None):
+            jar = self._session.cookie_jar
+            if hasattr(jar, "update_cookies"):
+                jar.update_cookies(clean, response_url=URL(f"{self._base_url}/"))
+
+    def export_session_state(self) -> dict[str, Any]:
+        """Export tokens, cookies, and lockout state for persistence."""
+        return {
+            "bearer_token": self._bearer_token,
+            "refresh_token": self._refresh_token,
+            "web_user_guid": self._web_user_guid,
+            "customer_id": self._customer_id,
+            "cookies": self._collect_cookies(),
+            "login_blocked": self._login_blocked,
+            "login_blocked_reason": self._login_blocked_reason,
+        }
+
+    def restore_session_state(self, state: Mapping[str, Any] | None) -> None:
+        """Restore persisted tokens, cookies, and lockout state."""
+        if not isinstance(state, Mapping):
+            return
+        bearer = state.get("bearer_token")
+        self._bearer_token = str(bearer) if bearer else None
+        refresh = state.get("refresh_token")
+        self._refresh_token = str(refresh) if refresh else None
+        guid = state.get("web_user_guid")
+        if guid:
+            self._web_user_guid = str(guid)
+        if state.get("customer_id") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                self._customer_id = int(state["customer_id"])
+        self._login_blocked = bool(state.get("login_blocked", False))
+        reason = state.get("login_blocked_reason")
+        self._login_blocked_reason = str(reason) if reason else None
+
+        self._restored_cookies = {}
+        raw_cookies = state.get("cookies")
+        if isinstance(raw_cookies, Mapping):
+            self._apply_cookies_to_jar(
+                {str(k): str(v) for k, v in raw_cookies.items() if k and v is not None}
+            )
+        if self._refresh_token and "refreshToken" not in self._restored_cookies:
+            self._apply_cookies_to_jar({"refreshToken": self._refresh_token})
+
+    async def _notify_session_update(self) -> None:
+        if self._on_session_update:
+            try:
+                res = self._on_session_update(self.export_session_state())
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as err:
+                _LOGGER.debug("Session update callback failed: %s", err)
+
+    async def _notify_login_blocked(self, reason: str) -> None:
+        if self._on_login_blocked:
+            try:
+                res = self._on_login_blocked(reason)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as err:
+                _LOGGER.debug("Login blocked callback failed: %s", err)
+
+    async def _mark_login_blocked(self, reason: str) -> None:
+        self._login_blocked = True
+        self._login_blocked_reason = reason
+        await self._notify_session_update()
+        await self._notify_login_blocked(reason)
+
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             jar = aiohttp.CookieJar()
+            if self._restored_cookies:
+                jar.update_cookies(
+                    self._restored_cookies,
+                    response_url=URL(f"{self._base_url}/"),
+                )
             timeout = aiohttp.ClientTimeout(total=20)
             self._session = aiohttp.ClientSession(cookie_jar=jar, timeout=timeout)
             self._owns_session = True
@@ -839,6 +1195,12 @@ class FlaschenpostApiClient:
     async def async_login(self) -> dict[str, Any]:
         """Authenticate with email and password (`POST /api/account/login`)."""
         async with self._auth_lock:
+            if self._login_blocked:
+                raise FlaschenpostCloudflareError(
+                    self._login_blocked_reason
+                    or "Automatic login is paused due to Cloudflare 429/captcha guard; complete manual repair."
+                )
+
             session = await self._ensure_session()
             url = f"{self._base_url}/api/account/login"
             headers = {
@@ -854,13 +1216,21 @@ class FlaschenpostApiClient:
                 "captcha": "",
             }
             async with session.post(url, json=payload, headers=headers) as resp:
-                if resp.status in (401, 403):
-                    text = await resp.text()
-                    raise FlaschenpostAuthError(
-                        f"Login rejected (HTTP {resp.status}): {text[:200]}"
-                    )
                 if resp.status >= 400:
                     text = await resp.text()
+                    if _is_cloudflare_challenge(
+                        resp.status, resp.headers, text, is_auth_endpoint=True
+                    ):
+                        reason = (
+                            f"Flaschenpost login blocked by Cloudflare/rate-limit guard "
+                            f"(HTTP {resp.status})"
+                        )
+                        await self._mark_login_blocked(reason)
+                        raise FlaschenpostCloudflareError(reason)
+                    if resp.status in (401, 403):
+                        raise FlaschenpostAuthError(
+                            f"Login rejected (HTTP {resp.status}): {text[:200]}"
+                        )
                     lower_text = text.lower()
                     if resp.status == 500 and (
                         "login war nicht erfolgreich" in lower_text
@@ -876,6 +1246,12 @@ class FlaschenpostApiClient:
                 content_type = resp.headers.get("Content-Type", "")
                 if "json" not in content_type.lower():
                     text = await resp.text()
+                    if _is_cloudflare_challenge(
+                        resp.status, resp.headers, text, is_auth_endpoint=True
+                    ):
+                        reason = "Flaschenpost login returned a Cloudflare challenge page"
+                        await self._mark_login_blocked(reason)
+                        raise FlaschenpostCloudflareError(reason)
                     raise FlaschenpostError(
                         f"Login returned unexpected content type {content_type}: {text[:200]}"
                     )
@@ -890,6 +1266,10 @@ class FlaschenpostApiClient:
                 )
 
             self._bearer_token = token
+            if data.get("refreshToken"):
+                self._refresh_token = str(data["refreshToken"])
+            self._login_blocked = False
+            self._login_blocked_reason = None
             self._web_user_guid = data.get("webUserExternalGuid")
             if not self._web_user_guid and session.cookie_jar:
                 for cookie in session.cookie_jar:
@@ -898,12 +1278,15 @@ class FlaschenpostApiClient:
                         break
             if data.get("userId"):
                 self._customer_id = int(data["userId"])
+            await self._notify_session_update()
             return data
 
     async def async_refresh_token(self) -> str:
         """Refresh JWT access token via cookies (`GET /api/account/refresh`)."""
         async with self._auth_lock:
             session = await self._ensure_session()
+            if self._refresh_token and "refreshToken" not in self._collect_cookies():
+                self._apply_cookies_to_jar({"refreshToken": self._refresh_token})
             url = f"{self._base_url}/api/account/refresh"
             headers = {
                 "User-Agent": APP_USER_AGENT,
@@ -913,11 +1296,28 @@ class FlaschenpostApiClient:
             }
             async with session.get(url, headers=headers) as resp:
                 if resp.status >= 400:
+                    text = await resp.text()
+                    if _is_cloudflare_challenge(
+                        resp.status, resp.headers, text, is_auth_endpoint=True
+                    ):
+                        reason = (
+                            f"Token refresh blocked by Cloudflare challenge "
+                            f"(HTTP {resp.status})"
+                        )
+                        await self._mark_login_blocked(reason)
+                        raise FlaschenpostCloudflareError(reason)
                     raise FlaschenpostAuthError(
                         f"Token refresh failed (HTTP {resp.status})"
                     )
                 content_type = resp.headers.get("Content-Type", "")
                 if "json" not in content_type.lower():
+                    text = await resp.text()
+                    if _is_cloudflare_challenge(
+                        resp.status, resp.headers, text, is_auth_endpoint=True
+                    ):
+                        reason = "Token refresh returned a Cloudflare challenge page"
+                        await self._mark_login_blocked(reason)
+                        raise FlaschenpostCloudflareError(reason)
                     raise FlaschenpostAuthError(
                         f"Token refresh returned non-JSON content type {content_type}"
                     )
@@ -927,7 +1327,150 @@ class FlaschenpostApiClient:
             if not token:
                 raise FlaschenpostAuthError("Refresh response missing token")
             self._bearer_token = token
+            if data.get("refreshToken"):
+                self._refresh_token = str(data["refreshToken"])
+            await self._notify_session_update()
             return token
+
+    async def _ensure_authenticated(self, *, allow_login_fallback: bool = True) -> None:
+        """Ensure a usable bearer token or cookie session, preferring cookies/refresh over `/login`."""
+        if self._bearer_token:
+            if not _jwt_is_expiring_soon(self._bearer_token):
+                return
+            if self._has_refresh_token():
+                try:
+                    await self.async_refresh_token()
+                    return
+                except FlaschenpostCloudflareError:
+                    raise
+                except FlaschenpostAuthError:
+                    if not _jwt_is_expiring_soon(self._bearer_token, margin_seconds=0):
+                        return
+                    if self._has_cookie_session():
+                        self._bearer_token = None
+                        return
+                    if not allow_login_fallback:
+                        raise
+                    await self.async_login()
+                    return
+            if not _jwt_is_expiring_soon(self._bearer_token, margin_seconds=0):
+                return
+            if self._has_cookie_session():
+                self._bearer_token = None
+                return
+            if not allow_login_fallback:
+                raise FlaschenpostAuthError("Bearer token has expired")
+            await self.async_login()
+            return
+
+        if self._has_cookie_session():
+            return
+
+        if self._has_refresh_token():
+            try:
+                await self.async_refresh_token()
+                return
+            except FlaschenpostCloudflareError:
+                raise
+            except FlaschenpostAuthError:
+                if not allow_login_fallback:
+                    raise
+                await self.async_login()
+                return
+
+        if not allow_login_fallback:
+            raise FlaschenpostAuthError("No Flaschenpost token or session cookies available")
+        await self.async_login()
+
+    async def async_apply_manual_auth(
+        self, raw_input: str | Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Apply captured token/cookies/cURL and verify against `/api/myaccount`."""
+        serialized = (
+            json.dumps(dict(raw_input))
+            if isinstance(raw_input, Mapping)
+            else raw_input
+        )
+        parsed = parse_manual_auth_input(serialized)
+
+        snapshot = (
+            self._bearer_token,
+            self._refresh_token,
+            dict(self._restored_cookies),
+            self._web_user_guid,
+            self._customer_id,
+            self._login_blocked,
+            self._login_blocked_reason,
+        )
+        try:
+            await self._ensure_session()
+            self._bearer_token = parsed.get("bearer_token")
+            self._refresh_token = parsed.get("refresh_token")
+            if parsed.get("web_user_guid"):
+                self._web_user_guid = parsed["web_user_guid"]
+            if parsed.get("customer_id") is not None:
+                self._customer_id = parsed["customer_id"]
+
+            cookies_to_apply = dict(parsed.get("cookies") or {})
+            if self._refresh_token and "refreshToken" not in cookies_to_apply:
+                cookies_to_apply["refreshToken"] = self._refresh_token
+            if cookies_to_apply:
+                self._apply_cookies_to_jar(cookies_to_apply)
+
+            # Temporarily allow validation without ever calling POST /api/account/login
+            self._login_blocked = False
+            self._login_blocked_reason = None
+
+            if not self._bearer_token and self._has_refresh_token():
+                if self._has_cookie_session():
+                    with contextlib.suppress(FlaschenpostAuthError):
+                        await self.async_refresh_token()
+                else:
+                    await self.async_refresh_token()
+
+            try:
+                account = await self._request(
+                    "GET",
+                    "/api/myaccount",
+                    _allow_login_fallback=False,
+                )
+            except FlaschenpostAuthError:
+                if self._bearer_token and self._has_cookie_session():
+                    self._bearer_token = None
+                    account = await self._request(
+                        "GET",
+                        "/api/myaccount",
+                        _allow_auth_retry=False,
+                        _allow_login_fallback=False,
+                    )
+                else:
+                    raise
+
+            if not isinstance(account, dict):
+                raise FlaschenpostAuthError("Unexpected account response while verifying token")
+
+            if not self._web_user_guid:
+                guid = account.get("externalId") or (
+                    ((account.get("custom") or {}).get("fields") or {}).get("WebUserId")
+                )
+                if guid:
+                    self._web_user_guid = str(guid)
+
+            self._login_blocked = False
+            self._login_blocked_reason = None
+            await self._notify_session_update()
+            return account
+        except Exception:
+            (
+                self._bearer_token,
+                self._refresh_token,
+                self._restored_cookies,
+                self._web_user_guid,
+                self._customer_id,
+                self._login_blocked,
+                self._login_blocked_reason,
+            ) = snapshot
+            raise
 
     async def _request(
         self,
@@ -940,10 +1483,11 @@ class FlaschenpostApiClient:
         authenticated: bool = True,
         retry_on_conflict: bool = False,
         _allow_auth_retry: bool = True,
+        _allow_login_fallback: bool = True,
     ) -> Any:
-        """Execute an HTTP request with automatic re-authentication & 409 retry."""
-        if authenticated and not self._bearer_token:
-            await self.async_login()
+        """Execute an HTTP request with automatic token refresh, re-auth, & 409 retry."""
+        if authenticated:
+            await self._ensure_authenticated(allow_login_fallback=_allow_login_fallback)
 
         session = await self._ensure_session()
         url = (
@@ -976,8 +1520,37 @@ class FlaschenpostApiClient:
                 method, url, params=params, json=json_body, headers=headers
             ) as resp:
                 if authenticated and resp.status in (401, 403):
+                    body_text = await resp.text()
+                    if _is_cloudflare_challenge(resp.status, resp.headers, body_text):
+                        reason = (
+                            f"Cloudflare challenge returned by {method} {path_or_url} "
+                            f"(HTTP {resp.status})"
+                        )
+                        await self._mark_login_blocked(reason)
+                        raise FlaschenpostCloudflareError(reason)
+
                     if _allow_auth_retry:
-                        await self.async_login()
+                        if self._has_refresh_token():
+                            try:
+                                await self.async_refresh_token()
+                            except FlaschenpostCloudflareError:
+                                raise
+                            except FlaschenpostAuthError:
+                                if self._bearer_token and self._has_cookie_session():
+                                    self._bearer_token = None
+                                elif not _allow_login_fallback:
+                                    raise
+                                else:
+                                    await self.async_login()
+                        elif self._bearer_token and self._has_cookie_session():
+                            self._bearer_token = None
+                        else:
+                            if not _allow_login_fallback:
+                                raise FlaschenpostAuthError(
+                                    f"{method} {path_or_url} unauthorized (HTTP {resp.status}): "
+                                    f"{body_text[:250]}"
+                                )
+                            await self.async_login()
                         return await self._request(
                             method,
                             path_or_url,
@@ -987,8 +1560,8 @@ class FlaschenpostApiClient:
                             authenticated=authenticated,
                             retry_on_conflict=retry_on_conflict,
                             _allow_auth_retry=False,
+                            _allow_login_fallback=_allow_login_fallback,
                         )
-                    body_text = await resp.text()
                     raise FlaschenpostAuthError(
                         f"{method} {path_or_url} unauthorized (HTTP {resp.status}): "
                         f"{body_text[:250]}"
@@ -1003,6 +1576,13 @@ class FlaschenpostApiClient:
 
                 if resp.status >= 400:
                     body_text = await resp.text()
+                    if _is_cloudflare_challenge(resp.status, resp.headers, body_text):
+                        reason = (
+                            f"Cloudflare challenge returned by {method} {path_or_url} "
+                            f"(HTTP {resp.status})"
+                        )
+                        await self._mark_login_blocked(reason)
+                        raise FlaschenpostCloudflareError(reason)
                     raise FlaschenpostError(
                         f"{method} {path_or_url} failed (HTTP {resp.status}): "
                         f"{body_text[:250]}"
@@ -2058,7 +2638,7 @@ class FlaschenpostApiClient:
     async def async_get_favorites(self, limit: int = 25) -> list[dict[str, Any]]:
         """Fetch customer's personal favorite products ("Meine Getränke")."""
         if not self._web_user_guid:
-            await self.async_login()
+            await self._ensure_authenticated()
         if not self._web_user_guid:
             await self.async_get_my_account()
         wh_id = self._warehouse_id

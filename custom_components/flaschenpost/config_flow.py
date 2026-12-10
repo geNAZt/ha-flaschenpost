@@ -14,11 +14,27 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import selector
+from homeassistant.helpers.storage import Store
 
-from .api import FlaschenpostApiClient, FlaschenpostAuthError, FlaschenpostError
+from .api import (
+    FlaschenpostApiClient,
+    FlaschenpostAuthError,
+    FlaschenpostCloudflareError,
+    FlaschenpostError,
+)
+from .auth_helper import (
+    async_register_auth_helper_views,
+    build_auth_helper_command,
+    consume_auth_callback_session,
+    create_auth_callback_session,
+    get_auth_callback_session,
+)
 from .const import (
     ALL_PAYMENT_METHODS,
+    AUTH_STORAGE_KEY_PREFIX,
+    AUTH_STORAGE_VERSION,
     CONF_DEFAULT_PAYMENT,
     CONF_DELIVERY_LOCATION,
     CONF_EMAIL,
@@ -30,6 +46,7 @@ from .const import (
     CONF_WAREHOUSE_ID,
     DEFAULT_SHOPPING_LIST_NAME,
     DOMAIN,
+    FLASCHENPOST_LOGIN_URL,
     PAYMENT_CREDIT_CARD,
     PAYMENT_INVOICE,
     PAYMENT_PAYPAL,
@@ -40,7 +57,7 @@ from .const import (
     SORT_PRICE_PER_UNIT,
     SORT_RELEVANCE,
 )
-from .coordinator import FlaschenpostCoordinator
+from .coordinator import FlaschenpostCoordinator, async_clear_cloudflare_repair_issue
 from .shopping_list import FlaschenpostShoppingListManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -84,12 +101,43 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
         self._account_data: dict[str, Any] = {}
         self._warehouse_id: int | None = None
         self._delivery_location: dict[str, float] = {}
+        self._callback_token: str | None = None
 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Return options flow handler."""
         return FlaschenpostOptionsFlow(config_entry)
+
+    async def _async_populate_client_setup_state(
+        self,
+        client: FlaschenpostApiClient,
+        account_data: dict[str, Any],
+        cart: dict[str, Any],
+        default_payment_override: str | None = None,
+    ) -> None:
+        """Populate discovered account, payment, and warehouse fields after auth."""
+        self._client = client
+        self._account_data = account_data
+        self._temp_mgr = FlaschenpostShoppingListManager(client=client)
+
+        try:
+            saved_methods = await client.async_get_saved_payment_methods()
+            for sm in saved_methods:
+                if sm.get("stored_payment_id"):
+                    self._stored_payment_id = sm["stored_payment_id"]
+                    if default_payment_override is None:
+                        self._default_payment = sm["payment_method"]
+                    break
+        except Exception as sm_err:
+            _LOGGER.debug(
+                "Could not query saved payment methods during setup: %s", sm_err
+            )
+
+        wh_cart = ((cart.get("custom") or {}).get("fields") or {}).get(
+            "RecentlyUsedWarehouseId"
+        )
+        self._warehouse_id = int(wh_cart) if wh_cart else client.warehouse_id
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -98,13 +146,28 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            if self._client is not None:
+                await self._client.async_close()
+                self._client = None
+
             email = user_input[CONF_EMAIL].strip()
             password = user_input[CONF_PASSWORD]
+            self._email = email
+            self._password = password
+            self._default_payment = user_input.get(
+                CONF_DEFAULT_PAYMENT, PAYMENT_CREDIT_CARD
+            )
+            self._iban_last4 = user_input.get(CONF_IBAN_LAST4, "").strip()
+            self._manage_lists_now = bool(user_input.get("manage_lists_now", False))
+
             client = FlaschenpostApiClient(email=email, password=password)
             try:
                 login_data = await client.async_login()
                 account_data = await client.async_get_my_account()
                 cart = await client.async_get_cart()
+            except FlaschenpostCloudflareError:
+                self._client = client
+                return await self.async_step_manual_auth()
             except FlaschenpostAuthError:
                 errors["base"] = "invalid_auth"
             except FlaschenpostError:
@@ -119,41 +182,22 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
                 await self.async_set_unique_id(user_guid)
                 self._abort_if_unique_id_configured()
 
-                self._email = email
-                self._password = password
                 self._user_guid = user_guid
-                self._default_payment = user_input.get(
-                    CONF_DEFAULT_PAYMENT, PAYMENT_CREDIT_CARD
+                await self._async_populate_client_setup_state(
+                    client,
+                    account_data,
+                    cart,
+                    default_payment_override=(
+                        user_input.get(CONF_DEFAULT_PAYMENT)
+                        if CONF_DEFAULT_PAYMENT in user_input
+                        else None
+                    ),
                 )
-                self._iban_last4 = user_input.get(CONF_IBAN_LAST4, "").strip()
-                self._manage_lists_now = bool(
-                    user_input.get("manage_lists_now", False)
-                )
-                self._client = client
-                self._account_data = account_data
-                self._temp_mgr = FlaschenpostShoppingListManager(client=client)
-
-                try:
-                    saved_methods = await client.async_get_saved_payment_methods()
-                    for sm in saved_methods:
-                        if sm.get("stored_payment_id"):
-                            self._stored_payment_id = sm["stored_payment_id"]
-                            if CONF_DEFAULT_PAYMENT not in user_input:
-                                self._default_payment = sm["payment_method"]
-                            break
-                except Exception as sm_err:
-                    _LOGGER.debug("Could not query saved payment methods during setup: %s", sm_err)
-
-                # Extract discovered warehouse ID
-                wh_cart = ((cart.get("custom") or {}).get("fields") or {}).get(
-                    "RecentlyUsedWarehouseId"
-                )
-                self._warehouse_id = int(wh_cart) if wh_cart else client.warehouse_id
 
                 # Advance to interactive map step to verify location & warehouse
                 return await self.async_step_location()
             finally:
-                if self._client is None or errors:
+                if self._client is not client or errors:
                     await client.async_close()
 
         schema = vol.Schema(
@@ -169,6 +213,129 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
         )
         return self.async_show_form(
             step_id="user", data_schema=schema, errors=errors
+        )
+
+    async def async_step_manual_auth(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle automatic browser login helper or manual paste when Cloudflare blocks login."""
+        errors: dict[str, str] = {}
+
+        if self._client is None:
+            self._client = FlaschenpostApiClient(
+                email=self._email,
+                password=self._password,
+            )
+
+        async_register_auth_helper_views(self.hass)
+        reauth_entry_id = self._reauth_entry.entry_id if self._reauth_entry else None
+        session = (
+            get_auth_callback_session(self.hass, self._callback_token)
+            if self._callback_token
+            else None
+        )
+        if session is None:
+            session = create_auth_callback_session(
+                self.hass,
+                mode="config_flow",
+                entry_id=reauth_entry_id,
+                email=self._email,
+            )
+            self._callback_token = session.token
+
+        if user_input is not None:
+            raw_input = str(user_input.get("token_input") or "").strip()
+            used_helper = bool(session.completed and session.captured_state)
+            if not used_helper and not raw_input:
+                errors["base"] = "waiting_for_helper"
+            else:
+                try:
+                    if used_helper and session.captured_state:
+                        self._client.restore_session_state(session.captured_state)
+                        account_data = session.captured_account or {}
+                    else:
+                        account_data = await self._client.async_apply_manual_auth(
+                            raw_input
+                        )
+
+                    consume_auth_callback_session(self.hass, session.token)
+                    self._callback_token = None
+
+                    if self._reauth_entry is not None:
+                        auth_store: Store[dict[str, Any]] = Store(
+                            self.hass,
+                            AUTH_STORAGE_VERSION,
+                            f"{AUTH_STORAGE_KEY_PREFIX}_{self._reauth_entry.entry_id}",
+                        )
+                        await auth_store.async_save(self._client.export_session_state())
+                        async_clear_cloudflare_repair_issue(
+                            self.hass, self._reauth_entry.entry_id
+                        )
+                        await self._client.async_close()
+                        self._client = None
+                        data_updates = (
+                            {CONF_PASSWORD: self._password} if self._password else {}
+                        )
+                        return self.async_update_reload_and_abort(
+                            self._reauth_entry,
+                            data_updates=data_updates,
+                        )
+
+                    cart = await self._client.async_get_cart()
+                except ValueError:
+                    errors["base"] = "invalid_token_format"
+                except FlaschenpostCloudflareError:
+                    errors["base"] = "cannot_connect"
+                except FlaschenpostAuthError:
+                    errors["base"] = "invalid_token_auth"
+                except FlaschenpostError:
+                    errors["base"] = "cannot_connect"
+                except Exception:
+                    _LOGGER.exception(
+                        "Unexpected error during Flaschenpost manual auth"
+                    )
+                    errors["base"] = "unknown"
+                else:
+                    user_guid = str(
+                        self._client.web_user_guid
+                        or account_data.get("externalId")
+                        or self._email.lower()
+                    )
+                    try:
+                        await self.async_set_unique_id(user_guid)
+                        self._abort_if_unique_id_configured()
+                    except AbortFlow:
+                        await self._client.async_close()
+                        self._client = None
+                        raise
+
+                    self._user_guid = user_guid
+                    await self._async_populate_client_setup_state(
+                        self._client,
+                        account_data,
+                        cart,
+                        default_payment_override=self._default_payment,
+                    )
+                    return await self.async_step_location()
+
+        helper_url, helper_command = build_auth_helper_command(self.hass, session)
+        schema = vol.Schema(
+            {
+                vol.Optional("token_input", default=""): selector.TextSelector(
+                    selector.TextSelectorConfig(multiline=True)
+                )
+            }
+        )
+        return self.async_show_form(
+            step_id="manual_auth",
+            data_schema=schema,
+            description_placeholders={
+                "email": self._email or "Flaschenpost",
+                "helper_command": helper_command,
+                "helper_url": helper_url,
+                "login_url": FLASCHENPOST_LOGIN_URL,
+            },
+            errors=errors,
         )
 
     async def async_step_location(
@@ -225,7 +392,10 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
                 if self._manage_lists_now:
                     return await self.async_step_manage_menu()
 
-                return self._create_flaschenpost_entry()
+                result = self._create_flaschenpost_entry()
+                await self._client.async_close()
+                self._client = None
+                return result
 
         schema = vol.Schema(
             {
@@ -249,6 +419,12 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _create_flaschenpost_entry(self) -> ConfigFlowResult:
         """Finalize and persist the config entry."""
+        if self._client is not None and getattr(self, "hass", None) is not None:
+            pending_key = self._user_guid or self._email
+            self.hass.data.setdefault(f"{DOMAIN}_pending_auth", {})[pending_key] = (
+                self._client.export_session_state()
+            )
+
         initial_lists = (
             self._temp_mgr.export_raw_lists() if self._temp_mgr else {}
         )
@@ -287,9 +463,11 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
             if action == MENU_VIEW_SUMMARY:
                 return await self.async_step_view_summary()
             if action == MENU_DONE:
+                result = self._create_flaschenpost_entry()
                 if self._client:
                     await self._client.async_close()
-                return self._create_flaschenpost_entry()
+                    self._client = None
+                return result
 
         schema = vol.Schema(
             {
@@ -528,21 +706,40 @@ class FlaschenpostConfigFlow(ConfigFlow, domain=DOMAIN):
         email = self._reauth_entry.data[CONF_EMAIL]
 
         if user_input is not None:
+            if self._client is not None:
+                await self._client.async_close()
+                self._client = None
+
             password = user_input[CONF_PASSWORD]
+            self._email = email
+            self._password = password
             client = FlaschenpostApiClient(email=email, password=password)
             try:
                 await client.async_login()
+            except FlaschenpostCloudflareError:
+                self._client = client
+                return await self.async_step_manual_auth()
             except FlaschenpostAuthError:
                 errors["base"] = "invalid_auth"
             except FlaschenpostError:
                 errors["base"] = "cannot_connect"
             else:
+                auth_store: Store[dict[str, Any]] = Store(
+                    self.hass,
+                    AUTH_STORAGE_VERSION,
+                    f"{AUTH_STORAGE_KEY_PREFIX}_{self._reauth_entry.entry_id}",
+                )
+                await auth_store.async_save(client.export_session_state())
+                async_clear_cloudflare_repair_issue(
+                    self.hass, self._reauth_entry.entry_id
+                )
                 return self.async_update_reload_and_abort(
                     self._reauth_entry,
                     data_updates={CONF_PASSWORD: password},
                 )
             finally:
-                await client.async_close()
+                if self._client is not client:
+                    await client.async_close()
 
         return self.async_show_form(
             step_id="reauth_confirm",

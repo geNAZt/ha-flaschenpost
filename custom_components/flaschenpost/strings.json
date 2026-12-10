@@ -12,6 +12,13 @@
           "manage_lists_now": "Manage shopping lists with interactive preview search right now"
         }
       },
+      "manual_auth": {
+        "title": "Manual Flaschenpost Login (Cloudflare Protection)",
+        "description": "Automatic login was blocked by Cloudflare (HTTP 429 / Captcha).\n\n**Automatic capture (recommended — no DevTools needed):**\n1. Run this one-time command on your Mac, Linux, or Windows PC (requires Python 3 + Chrome, Edge, or Brave):\n`{helper_command}`\n*(On Windows PowerShell: `irm \"{helper_url}\" | python -`)*\n2. Sign in as **{email}** in the browser window that opens and solve the Cloudflare check. The helper will automatically capture your session, send it to Home Assistant, and close.\n3. Click **Submit** below to continue.\n\n**Optional manual fallback:** If you prefer not to run the command, sign in at [{login_url}]({login_url}) and paste a `Cookie:` header, `Bearer` token, JSON, or `Copy as cURL` below.",
+        "data": {
+          "token_input": "Optional manual token / Cookie header / cURL (leave empty if using command above)"
+        }
+      },
       "location": {
         "title": "Verify Delivery Location & Warehouse",
         "description": "Verify your delivery location on the map. Flaschenpost uses this to route orders to the correct warehouse (Assigned Warehouse: {warehouse_id}).",
@@ -69,10 +76,13 @@
     "error": {
       "cannot_connect": "Failed to connect to Flaschenpost",
       "invalid_auth": "Invalid email or password",
+      "invalid_token_format": "Could not parse a valid token, refresh JSON, Cookie header, or cURL command from your input",
+      "invalid_token_auth": "The pasted token or session cookies were rejected or expired. Please refresh in your browser and paste again.",
       "outside_delivery_area": "The selected location is outside the Flaschenpost delivery area",
       "empty_query": "Please enter a product query to search",
       "no_custom_lists": "No custom lists found to delete (the default list cannot be deleted)",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "waiting_for_helper": "Waiting for login from the helper script. Complete sign-in in the browser window that opened (or paste credentials manually) and click Submit again."
     },
     "abort": {
       "already_configured": "Account is already configured",
@@ -164,6 +174,32 @@
       "outside_delivery_area": "The selected location is outside the Flaschenpost delivery area",
       "empty_query": "Please enter a product query to search",
       "no_custom_lists": "No custom lists found to delete (the default list cannot be deleted)"
+    }
+  },
+  "issues": {
+    "cloudflare_login_required": {
+      "title": "Flaschenpost login blocked by Cloudflare for {email}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Sign in manually to Flaschenpost",
+            "description": "Flaschenpost blocked automatic login with HTTP 429 / a Cloudflare captcha. Background login retries have been paused.\n\n**Automatic capture (recommended — no DevTools needed):**\n1. Run this one-time command on your Mac, Linux, or Windows PC (requires Python 3 + Chrome, Edge, or Brave):\n`{helper_command}`\n*(On Windows PowerShell: `irm \"{helper_url}\" | python -`)*\n2. Sign in as **{email}** in the browser window that opens and solve the Cloudflare check. The helper automatically captures your session cookies & token, sends them to Home Assistant, and resumes polling.\n3. Click **Submit** below to close this dialog.\n\n**Optional manual fallback:** Leave the box empty if you used the command above, or paste a `Cookie:` header, `Bearer` token, JSON, or `Copy as cURL` from [{login_url}]({login_url}).",
+            "data": {
+              "token_input": "Optional manual token / Cookie header / cURL (leave empty if using command above)"
+            }
+          }
+        },
+        "error": {
+          "invalid_token_format": "Could not parse a valid token, refresh JSON, Cookie header, or cURL command from your input",
+          "invalid_auth": "The pasted token or session cookies were rejected or expired. Please refresh in your browser and paste again.",
+          "cannot_connect": "Failed to verify the pasted session with Flaschenpost",
+          "unknown": "Unexpected error while verifying your Flaschenpost session",
+          "waiting_for_helper": "Waiting for login from the helper script. Complete sign-in in the browser window that opened (or paste credentials manually) and click Submit again."
+        },
+        "abort": {
+          "entry_not_found": "The Flaschenpost integration entry could not be found."
+        }
+      }
     }
   },
   "entity": {

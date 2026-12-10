@@ -16,18 +16,26 @@ from homeassistant.core import (
     ServiceResponse,
     SupportsResponse,
 )
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
 from .api import FlaschenpostApiClient, FlaschenpostError
+from .auth_helper import async_register_auth_helper_views
 from .const import (
     ALL_PAYMENT_METHODS,
+    AUTH_STORAGE_KEY_PREFIX,
+    AUTH_STORAGE_VERSION,
     CONF_DEFAULT_PAYMENT,
     CONF_EMAIL,
     CONF_INITIAL_SHOPPING_LISTS,
     CONF_PASSWORD,
     CONF_STORED_PAYMENT_ID,
+    CONF_USER_GUID,
     DOMAIN,
     ORIGIN_REORDER,
     ORIGIN_SEARCH,
@@ -59,7 +67,11 @@ from .const import (
     STORAGE_VERSION,
     UNIT_TYPE_UNIT,
 )
-from .coordinator import FlaschenpostCoordinator, async_resolve_payment_parameters
+from .coordinator import (
+    FlaschenpostCoordinator,
+    async_clear_cloudflare_repair_issue,
+    async_resolve_payment_parameters,
+)
 from .shopping_list import (
     FlaschenpostShoppingListManager,
     parse_shopping_item_spec,
@@ -276,12 +288,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_STORED_PAYMENT_ID,
         entry.data.get(CONF_STORED_PAYMENT_ID),
     )
+
+    auth_store: Store[dict[str, Any]] = Store(
+        hass, AUTH_STORAGE_VERSION, f"{AUTH_STORAGE_KEY_PREFIX}_{entry.entry_id}"
+    )
+    coordinator: FlaschenpostCoordinator | None = None
+
+    async def _on_session_update(state: dict[str, Any]) -> None:
+        await auth_store.async_save(state)
+
+    def _on_login_blocked(reason: str) -> None:
+        if coordinator is not None:
+            coordinator.pause_for_cloudflare_repair(reason)
+
     client = FlaschenpostApiClient(
         email=entry.data[CONF_EMAIL],
         password=entry.data[CONF_PASSWORD],
         default_payment_method=default_payment,
         stored_payment_id=stored_payment_id,
+        on_session_update=_on_session_update,
+        on_login_blocked=_on_login_blocked,
     )
+
+    pending_map = hass.data.get(f"{DOMAIN}_pending_auth")
+    pending_auth: dict[str, Any] | None = None
+    if isinstance(pending_map, dict):
+        user_guid = entry.data.get(CONF_USER_GUID) or entry.unique_id
+        if user_guid and user_guid in pending_map:
+            pending_auth = pending_map.pop(user_guid)
+        elif entry.data.get(CONF_EMAIL) in pending_map:
+            pending_auth = pending_map.pop(entry.data[CONF_EMAIL])
+
+    if isinstance(pending_auth, dict):
+        client.restore_session_state(pending_auth)
+        await auth_store.async_save(client.export_session_state())
+    else:
+        stored_auth = await auth_store.async_load()
+        if isinstance(stored_auth, dict):
+            client.restore_session_state(stored_auth)
+
     db_path = hass.config.path("flaschenpost.db") if hasattr(hass, "config") and hasattr(hass.config, "path") else "flaschenpost.db"
     storage = FlaschenpostSqliteStorage(db_path=db_path, hass=hass)
     store: Store[dict[str, Any]] = Store(
@@ -324,7 +369,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         client=client,
         shopping_list=shopping_list,
     )
-    await coordinator.async_config_entry_first_refresh()
+    if client.login_blocked and not client.has_session_credentials:
+        coordinator.pause_for_cloudflare_repair(client.login_blocked_reason)
+    else:
+        try:
+            await coordinator.async_config_entry_first_refresh()
+        except ConfigEntryNotReady:
+            if client.login_blocked:
+                coordinator.pause_for_cloudflare_repair(client.login_blocked_reason)
+            else:
+                raise
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
@@ -346,6 +400,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _async_register_services(hass)
     async_register_websocket_commands(hass)
+    async_register_auth_helper_views(hass)
     await _async_register_frontend_panel(hass)
     return True
 
@@ -361,6 +416,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass.services.async_remove(DOMAIN, svc)
             _async_unregister_frontend_panel(hass)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up persisted auth session and repair issues when entry is removed."""
+    async_clear_cloudflare_repair_issue(hass, entry.entry_id)
+    auth_store: Store[dict[str, Any]] = Store(
+        hass, AUTH_STORAGE_VERSION, f"{AUTH_STORAGE_KEY_PREFIX}_{entry.entry_id}"
+    )
+    with contextlib.suppress(Exception):
+        await auth_store.async_remove()
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
@@ -803,7 +868,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 vol.Optional("config_entry_id"): cv.string,
                 vol.Required("list_name"): cv.string,
                 vol.Optional("random_enabled"): cv.boolean,
-                vol.Optional("random_count"): cv.positive_int,
+                vol.Optional("random_count"): vol.positive_int,
                 vol.Optional("consume_on_order"): cv.boolean,
                 vol.Optional("consume_action"): vol.In(["complete", "delete"]),
             }

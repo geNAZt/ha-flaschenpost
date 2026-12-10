@@ -12,6 +12,13 @@
           "manage_lists_now": "Einkaufslisten jetzt direkt mit interaktiver Vorschau-Suche verwalten"
         }
       },
+      "manual_auth": {
+        "title": "Manueller flaschenpost-Login (Cloudflare-Schutz)",
+        "description": "Der automatische Login wurde von Cloudflare blockiert (HTTP 429 / Captcha).\n\n**Automatische Erfassung (empfohlen — keine DevTools nötig):**\n1. Führe diesen Einmal-Befehl auf deinem Mac, Linux- oder Windows-PC aus (benötigt Python 3 + Chrome, Edge oder Brave):\n`{helper_command}`\n*(Unter Windows PowerShell: `irm \"{helper_url}\" | python -`)*\n2. Melde dich im geöffneten Browser-Fenster als **{email}** an und löse die Cloudflare-Prüfung. Das Skript erkennt deine Sitzung automatisch, sendet sie an Home Assistant und schließt sich wieder.\n3. Klicke unten auf **Absenden**, um fortzufahren.\n\n**Optionaler manueller Fallback:** Alternativ kannst du dich auf [{login_url}]({login_url}) anmelden und unten einen `Cookie:`-Header, `Bearer`-Token, JSON oder `Als cURL kopieren` einfügen.",
+        "data": {
+          "token_input": "Optionaler manueller Token / Cookie-Header / cURL (leer lassen bei Nutzung des Befehls)"
+        }
+      },
       "location": {
         "title": "Lieferort & Lager prüfen",
         "description": "Prüfe deinen Lieferort auf der Karte. flaschenpost verwendet diese Koordinaten, um das zuständige Lager zuzuordnen (Zugewiesenes Lager: {warehouse_id}).",
@@ -69,10 +76,13 @@
     "error": {
       "cannot_connect": "Verbindung zu flaschenpost fehlgeschlagen",
       "invalid_auth": "E-Mail oder Passwort ungültig",
+      "invalid_token_format": "Aus der Eingabe konnte kein gültiger Token, kein Refresh-JSON, Cookie-Header oder cURL-Befehl erkannt werden",
+      "invalid_token_auth": "Der eingefügte Token oder die Cookies wurden abgelehnt oder sind abgelaufen. Bitte im Browser aktualisieren und erneut einfügen.",
       "outside_delivery_area": "Der ausgewählte Standort befindet sich außerhalb des flaschenpost-Liefergebiets",
       "empty_query": "Bitte gib einen Suchbegriff ein",
       "no_custom_lists": "Keine benutzerdefinierten Listen vorhanden (die Standardliste kann nicht gelöscht werden)",
-      "unknown": "Unerwarteter Fehler"
+      "unknown": "Unerwarteter Fehler",
+      "waiting_for_helper": "Noch keine Sitzung vom Hilfsskript empfangen. Bitte schließe den Login im geöffneten Browser-Fenster ab (oder füge die Daten manuell ein) und klicke erneut auf Absenden."
     },
     "abort": {
       "already_configured": "Dieses Konto ist bereits eingerichtet",
@@ -164,6 +174,32 @@
       "outside_delivery_area": "Der ausgewählte Standort befindet sich außerhalb des flaschenpost-Liefergebiets",
       "empty_query": "Bitte gib einen Suchbegriff ein",
       "no_custom_lists": "Keine benutzerdefinierten Listen vorhanden (die Standardliste kann nicht gelöscht werden)"
+    }
+  },
+  "issues": {
+    "cloudflare_login_required": {
+      "title": "flaschenpost-Login durch Cloudflare blockiert für {email}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manuell bei flaschenpost anmelden",
+            "description": "flaschenpost hat den automatischen Login mit HTTP 429 / Cloudflare-Captcha blockiert. Automatische Login-Versuche wurden pausiert.\n\n**Automatische Erfassung (empfohlen — keine DevTools nötig):**\n1. Führe diesen Einmal-Befehl auf deinem Mac, Linux- oder Windows-PC aus (benötigt Python 3 + Chrome, Edge oder Brave):\n`{helper_command}`\n*(Unter Windows PowerShell: `irm \"{helper_url}\" | python -`)*\n2. Melde dich im geöffneten Browser-Fenster als **{email}** an und löse die Cloudflare-Prüfung. Das Skript erfasst automatisch deine Sitzungs-Cookies & Tokens, überträgt sie an Home Assistant und setzt die Abfragen fort.\n3. Klicke unten auf **Absenden**, um diesen Dialog zu schließen.\n\n**Optionaler manueller Fallback:** Lasse das Feld leer, wenn du den Befehl oben genutzt hast, oder füge einen `Cookie:`-Header, `Bearer`-Token, JSON oder `Als cURL kopieren` von [{login_url}]({login_url}) ein.",
+            "data": {
+              "token_input": "Optionaler manueller Token / Cookie-Header / cURL (leer lassen bei Nutzung des Befehls)"
+            }
+          }
+        },
+        "error": {
+          "invalid_token_format": "Aus der Eingabe konnte kein gültiger Token, kein Refresh-JSON, Cookie-Header oder cURL-Befehl erkannt werden",
+          "invalid_auth": "Der eingefügte Token oder die Cookies wurden abgelehnt oder sind abgelaufen. Bitte im Browser aktualisieren und erneut einfügen.",
+          "cannot_connect": "Verifizierung der Sitzung mit flaschenpost fehlgeschlagen",
+          "unknown": "Unerwarteter Fehler beim Prüfen der flaschenpost-Sitzung",
+          "waiting_for_helper": "Noch keine Sitzung vom Hilfsskript empfangen. Bitte schließe den Login im geöffneten Browser-Fenster ab (oder füge die Daten manuell ein) und klicke erneut auf Absenden."
+        },
+        "abort": {
+          "entry_not_found": "Der zugehörige flaschenpost-Eintrag wurde nicht gefunden."
+        }
+      }
     }
   },
   "entity": {

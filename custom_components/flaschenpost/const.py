@@ -7,6 +7,8 @@ from datetime import timedelta
 DOMAIN = "flaschenpost"
 
 BASE_URL = "https://www.flaschenpost.de"
+FLASCHENPOST_LOGIN_URL = f"{BASE_URL}/auth/login"
+FLASCHENPOST_TOKEN_REFRESH_URL = f"{BASE_URL}/api/account/refresh"
 FRONTEND_VERSION = "v-2026-12-08t19:43:23.931z"
 APP_USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
@@ -77,9 +79,14 @@ ORIGIN_FAVORITES = 15
 ORIGIN_CART = 16
 ORIGIN_REORDER = 20
 
-# Storage for local HA Flaschenpost shopping lists
+# Storage for local HA Flaschenpost shopping lists and persisted auth session
 STORAGE_VERSION = 2
 STORAGE_KEY_PREFIX = f"{DOMAIN}_shopping_list"
+AUTH_STORAGE_VERSION = 1
+AUTH_STORAGE_KEY_PREFIX = f"{DOMAIN}_auth"
+
+# Repairs issue IDs / translation keys
+ISSUE_CLOUDFLARE_LOGIN_REQUIRED = "cloudflare_login_required"
 
 # Service names
 SERVICE_SEARCH_PRODUCTS = "search_products"
