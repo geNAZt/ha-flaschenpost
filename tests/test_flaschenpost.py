@@ -4783,6 +4783,32 @@ class TestFlaschenpostHelpers(unittest.TestCase):
         ns: dict[str, Any] = {}
         exec(compile(script_src, "flaschenpost_login_helper.py", "exec"), ns)
         self.assertEqual(ns["CALLBACK_URL"], "http://127.0.0.1:8123/api/flaschenpost/auth_callback/tok123")
+        # Verify _pick_cdp_target skips Vivaldi internal UI pages and prefers flaschenpost.de webview/page
+        vivaldi_targets = [
+            {
+                "type": "page",
+                "url": "chrome-extension://mpognobbkildjkofajifpdfhcoklimli/browser.html",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/UI",
+            },
+            {
+                "type": "page",
+                "url": "vivaldi://welcome",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/WELCOME",
+            },
+            {
+                "type": "webview",
+                "url": "https://www.flaschenpost.de/auth/login",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/FP",
+            },
+        ]
+        self.assertEqual(
+            ns["_pick_cdp_target"](vivaldi_targets),
+            ("ws://127.0.0.1:9222/devtools/page/FP", True),
+        )
+        self.assertEqual(
+            ns["_pick_cdp_target"](vivaldi_targets[:2]),
+            (None, False),
+        )
 
         # Spin up a tiny loopback RFC 6455 server to test _CdpClient (handshake, masked frame, >125B frame, ping/pong)
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

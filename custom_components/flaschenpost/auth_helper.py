@@ -610,9 +610,41 @@ class _CdpClient:
             pass
 
 
+def _pick_cdp_target(targets: list[dict[str, Any]]) -> tuple[str | None, bool]:
+    """Pick the Flaschenpost page/webview target, skipping browser-internal UI pages (e.g. Vivaldi)."""
+    fallback_http: str | None = None
+    for t in targets:
+        ws_url = t.get("webSocketDebuggerUrl")
+        if not ws_url:
+            continue
+        t_type = str(t.get("type") or "").lower()
+        if t_type not in ("page", "webview"):
+            continue
+        url = str(t.get("url") or "").strip().lower()
+        if "flaschenpost.de" in url:
+            return str(ws_url), True
+        if url.startswith(("http://", "https://")) and fallback_http is None:
+            fallback_http = str(ws_url)
+    return fallback_http, False
+
+
+def _get_browser_cdp_ws(port: int) -> str | None:
+    """Fetch browser-level CDP WebSocket URL from /json/version (supports Storage.getCookies)."""
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json/version", timeout=1.5
+        ) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        ws_url = info.get("webSocketDebuggerUrl")
+        return str(ws_url) if ws_url else None
+    except Exception:
+        return None
+
+
 def _wait_for_cdp_ws(port: int, proc: subprocess.Popen[Any], timeout: float = 20.0) -> str:
-    """Wait until the browser exposes a page target on its local CDP port."""
+    """Wait until the browser exposes the Flaschenpost page/webview target on its local CDP port."""
     deadline = time.monotonic() + timeout
+    first_seen_at: float | None = None
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -622,12 +654,22 @@ def _wait_for_cdp_ws(port: int, proc: subprocess.Popen[Any], timeout: float = 20
                 f"http://127.0.0.1:{port}/json/list", timeout=1.5
             ) as resp:
                 targets = json.loads(resp.read().decode("utf-8"))
-            for t in targets:
-                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                    return str(t["webSocketDebuggerUrl"])
+            if isinstance(targets, list):
+                if first_seen_at is None:
+                    first_seen_at = time.monotonic()
+                ws_url, is_exact = _pick_cdp_target(targets)
+                if ws_url and (is_exact or (time.monotonic() - first_seen_at) >= 2.0):
+                    return ws_url
+                if (time.monotonic() - first_seen_at) >= 4.0:
+                    browser_ws = _get_browser_cdp_ws(port)
+                    if browser_ws:
+                        return browser_ws
         except Exception as err:
             last_err = err
         time.sleep(0.25)
+    browser_ws = _get_browser_cdp_ws(port)
+    if browser_ws:
+        return browser_ws
     raise RuntimeError(f"Could not connect to browser CDP endpoint: {last_err}")
 
 
@@ -743,7 +785,11 @@ def main() -> int:
         )
         ws_url = _wait_for_cdp_ws(port, proc)
         cdp = _CdpClient(ws_url)
-        cdp.call("Network.enable")
+        try:
+            cdp.call("Network.enable", timeout=5.0)
+        except Exception:
+            # Non-fatal (e.g. browser-level fallback target); cookie polling still captures full session.
+            pass
 
         login_request_ids: set[str] = set()
         captured: dict[str, Any] = {}
@@ -760,8 +806,22 @@ def main() -> int:
             try:
                 events = cdp.pop_events()
             except ConnectionError:
-                print("Browser was closed before login completed.", file=sys.stderr)
-                return 1
+                if proc.poll() is not None:
+                    print("Browser was closed before login completed.", file=sys.stderr)
+                    return 1
+                # Target may have swapped on navigation/redirect; try re-attaching cleanly.
+                cdp.close()
+                try:
+                    ws_url = _wait_for_cdp_ws(port, proc, timeout=5.0)
+                    cdp = _CdpClient(ws_url)
+                    try:
+                        cdp.call("Network.enable", timeout=3.0)
+                    except Exception:
+                        pass
+                    events = []
+                except Exception:
+                    print("Browser was closed before login completed.", file=sys.stderr)
+                    return 1
 
             for evt in events:
                 method = evt.get("method")
