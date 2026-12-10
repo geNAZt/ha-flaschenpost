@@ -868,7 +868,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 vol.Optional("config_entry_id"): cv.string,
                 vol.Required("list_name"): cv.string,
                 vol.Optional("random_enabled"): cv.boolean,
-                vol.Optional("random_count"): vol.positive_int,
+                vol.Optional("random_count"): cv.positive_int,
                 vol.Optional("consume_on_order"): cv.boolean,
                 vol.Optional("consume_action"): vol.In(["complete", "delete"]),
             }
